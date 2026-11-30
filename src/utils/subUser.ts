@@ -30,6 +30,7 @@ export type ActionKind =
   | 'server.stop'
   | 'server.send_command'
   | 'server.update_config'
+  | 'server.set_idle_stop'
   | 'server.delete'
   | 'server.reinstall'
   | 'server.create'
@@ -42,6 +43,7 @@ const MIN_ROLE: Record<ActionKind, OrgRole> = {
   'server.stop':          'operator',
   'server.send_command':  'operator',
   'server.update_config': 'admin',
+  'server.set_idle_stop': 'admin',
   'server.delete':        'admin',
   'server.reinstall':     'admin',
   'server.create':        'admin',

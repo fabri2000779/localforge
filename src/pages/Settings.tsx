@@ -1,5 +1,5 @@
 /** Settings page with sub-tabs (Account, Team, Backup Storage, System); deep-linkable via ?tab=. */
-import { useEffect, useState } from 'react';
+import { useEffect } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   Activity, Cpu, HardDrive, Container, Box, Info,
@@ -26,19 +26,12 @@ const TABS: Array<{ id: SettingsTab; label: string; icon: React.ReactNode }> = [
 
 export function Settings() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const initialTab = (searchParams.get('tab') as SettingsTab | null) ?? 'account';
-  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  // The URL is the single source of truth for the active tab (deep links + back/forward).
+  const activeTab = (searchParams.get('tab') as SettingsTab | null) ?? 'account';
 
-  // Keep the URL in sync so back-navigation works and deep-links land correctly.
   function selectTab(tab: SettingsTab) {
-    setActiveTab(tab);
     setSearchParams(tab === 'account' ? {} : { tab });
   }
-
-  // The URL is the single source of truth for the active tab (deep links + back/forward).
-  useEffect(() => {
-    setActiveTab((searchParams.get('tab') as SettingsTab | null) ?? 'account');
-  }, [searchParams]);
 
   const { status, info, checkStatus, fetchInfo, isChecking } = useDockerStore();
   useEffect(() => {
@@ -168,7 +161,7 @@ export function Settings() {
             </div>
             <div className="flex items-center gap-2 pt-4 mt-3 border-t border-[var(--color-border)]">
               <span className="eyebrow">Version</span>
-              <span className="font-mono text-xs text-slate-300">v0.1.52</span>
+              <span className="font-mono text-xs text-slate-300">v1.1.0</span>
             </div>
           </section>
 

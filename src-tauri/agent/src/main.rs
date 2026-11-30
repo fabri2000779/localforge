@@ -165,6 +165,8 @@ async fn serve(config_path: &std::path::Path) -> anyhow::Result<()> {
     localforge_backend_local::spawn_scheduler(backend.clone(), cfg.data_root.clone(), resolver);
     // Watch for unexpected container exits 24/7 and auto-restart per policy.
     localforge_backend_local::spawn_crash_watcher(backend.clone(), cfg.data_root.clone());
+    // Optional idle auto-stop watcher (acts only on servers with `idle_stop_minutes` enabled).
+    localforge_backend_local::spawn_idle_watcher(backend.clone());
 
     let app_state = routes::AppState {
         backend,

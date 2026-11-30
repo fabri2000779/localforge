@@ -11,21 +11,38 @@ pub fn supports(game_type: &str) -> bool {
     matches!(game_type, "minecraft-java")
 }
 
-/// Send `list` and parse the most recent response from the log.
+/// Send `list` and parse the fresh response from the log (ignoring stale `players online:` lines
+/// that were already present before `list` was sent).
 pub async fn list_players_mc(docker: &DockerManager, cid: &str) -> Result<Vec<Player>, String> {
+    let before = docker.get_logs(cid, 60).await.unwrap_or_default();
     docker
         .send_stdin(cid, "list\n")
         .await
         .map_err(|e| e.to_string())?;
     // Poll: a busy server can take well over 700 ms to answer; give up after ~2 s.
+    let mut latest_lines = Vec::new();
     for _ in 0..8 {
         tokio::time::sleep(Duration::from_millis(250)).await;
         let lines = docker.get_logs(cid, 60).await.map_err(|e| e.to_string())?;
-        if let Some(players) = parse_list_output_opt(&lines) {
+        if let Some(players) = find_fresh_list_output(&before, &lines) {
             return Ok(players);
         }
+        latest_lines = lines;
     }
-    Ok(Vec::new())
+    Ok(parse_list_output_opt(&latest_lines).unwrap_or_default())
+}
+
+/// Extract only log lines appended after `before` and parse any `players online:` line among them.
+fn find_fresh_list_output(before: &[String], after: &[String]) -> Option<Vec<Player>> {
+    let max_overlap = before.len().min(after.len());
+    let mut overlap = 0usize;
+    for k in (1..=max_overlap).rev() {
+        if before[before.len() - k..] == after[..k] {
+            overlap = k;
+            break;
+        }
+    }
+    parse_list_output_opt(&after[overlap..])
 }
 
 /// Apply a moderation action via the Minecraft console.
@@ -160,5 +177,22 @@ mod tests {
     fn reason_keeps_spaces_but_not_newlines() {
         assert_eq!(sanitize_reason("being  rude"), "being  rude".to_string());
         assert!(!sanitize_reason("rude\nop Mallory").contains('\n'));
+    }
+
+    #[test]
+    fn fresh_list_ignores_stale_roster_until_new_line_arrives() {
+        let before = vec![
+            "[12:00:00] There are 2 of a max of 20 players online: Alice, Bob".to_string(),
+            "[12:00:05] Alice left the game".to_string(),
+        ];
+        // Server hasn't printed the new `list` response yet — must return None, not stale [Alice, Bob].
+        assert!(find_fresh_list_output(&before, &before).is_none());
+
+        // New response arrives at the bottom of the window.
+        let mut after = before.clone();
+        after.push("[12:00:10] There are 1 of a max of 20 players online: Bob".to_string());
+        let players = find_fresh_list_output(&before, &after).unwrap();
+        assert_eq!(players.len(), 1);
+        assert_eq!(players[0].name, "Bob");
     }
 }

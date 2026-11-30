@@ -327,6 +327,27 @@ pub async fn update_server_config(
     })
 }
 
+/// Configure optional idle auto-stop (`None` disables it; `Some(minutes)` stops the server
+/// when 0 players are online for that many continuous minutes).
+#[tauri::command(rename_all = "camelCase")]
+pub async fn set_server_idle_stop(
+    server_id: String,
+    minutes: Option<u32>,
+    node_id: Option<String>,
+    state: State<'_, NodeRegistry>,
+) -> Result<ServerResponse, String> {
+    let backend = require_backend(&state, node_id.as_deref()).await?;
+    let server = backend
+        .set_idle_stop(&server_id, minutes)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(ServerResponse {
+        success: true,
+        server: Some(server),
+        error: None,
+    })
+}
+
 /// Push the saved config into the game's files and container (best-effort: an agent built before
 /// this route existed answers 404, so the server keeps running with what it had and we log the miss).
 async fn apply_server_config(

@@ -24,6 +24,8 @@ export interface Server {
   config: Record<string, string>;
   installed: boolean;
   install_container_id?: string;
+  /** Optional idle auto-stop timeout in minutes (`null`/`undefined` = disabled). */
+  idle_stop_minutes?: number | null;
 }
 
 type PortProtocol = 'tcp' | 'udp' | 'both';
@@ -116,6 +118,8 @@ export interface CreateServerRequest {
   port?: number;
   config?: Record<string, string>;
   memory_mb?: number;
+  /** Optional idle auto-stop timeout in minutes (omitted/null = disabled by default). */
+  idle_stop_minutes?: number | null;
 }
 
 // Node / multi-host types

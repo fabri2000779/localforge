@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use localforge_core::types::{Schedule, ServerStatus};
+use localforge_core::types::{PlayerAction, Schedule, ServerStatus};
 use localforge_core::{BackendError, NodeBackend};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -75,7 +75,7 @@ async fn run(backend: Arc<dyn NodeBackend>, link: CloudLink, data_root: std::pat
     }
 }
 
-/// Staged, time-boxed connect: DNS → TCP → TLS+WS upgrade.
+/// Staged, time-boxed connect: DNS → TCP (trying every resolved address for IPv6→IPv4 fallback) → TLS+WS upgrade.
 async fn connect(
     url: &str,
     host: &str,
@@ -88,11 +88,22 @@ async fn connect(
             .map_err(|_| format!("dns timeout for {host}"))?
             .map_err(|e| format!("dns: {e}"))?
             .collect();
-    let addr = addrs.into_iter().next().ok_or_else(|| format!("no address for {host}"))?;
-    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
-        .await
-        .map_err(|_| "tcp timeout".to_string())?
-        .map_err(|e| format!("tcp: {e}"))?;
+    if addrs.is_empty() {
+        return Err(format!("no address for {host}"));
+    }
+    let mut last_err = String::from("no reachable address");
+    let mut connected_tcp = None;
+    for addr in addrs {
+        match timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                connected_tcp = Some(stream);
+                break;
+            }
+            Ok(Err(e)) => last_err = format!("tcp({addr}): {e}"),
+            Err(_) => last_err = format!("tcp timeout({addr})"),
+        }
+    }
+    let tcp = connected_tcp.ok_or(last_err)?;
     let _ = tcp.set_nodelay(true);
     let (ws, _resp) = timeout(
         CONNECT_TIMEOUT,
@@ -108,7 +119,10 @@ async fn serve_connection(mut ws: Ws, backend: Arc<dyn NodeBackend>, data_root: 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
     let attach: AttachMap = Arc::new(Mutex::new(HashMap::new()));
     let mut ping = tokio::time::interval(PING_INTERVAL);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await; // swallow the immediate first tick
+    let mut last_rx = tokio::time::Instant::now();
+    let max_silence = PING_INTERVAL * 2 + Duration::from_secs(10);
 
     loop {
         tokio::select! {
@@ -120,11 +134,16 @@ async fn serve_connection(mut ws: Ws, backend: Arc<dyn NodeBackend>, data_root: 
                 None => break,
             },
             _ = ping.tick() => {
+                if last_rx.elapsed() >= max_silence {
+                    tracing::warn!("[relay] no pong/frames for {:?}; reconnecting", last_rx.elapsed());
+                    break;
+                }
                 let ping = json!({ "type": "ping" }).to_string();
                 if ws.send(Message::Text(ping.into())).await.is_err() { break; }
             }
             frame = ws.next() => match frame {
                 Some(Ok(Message::Text(txt))) => {
+                    last_rx = tokio::time::Instant::now();
                     if let Ok(f) = serde_json::from_str::<RelayFrame>(&txt) {
                         if f.ty == "cmd" {
                             tokio::spawn(handle_cmd(f, backend.clone(), out_tx.clone(), attach.clone(), data_root.clone()));
@@ -132,8 +151,13 @@ async fn serve_connection(mut ws: Ws, backend: Arc<dyn NodeBackend>, data_root: 
                         // hello / presence / pong / our own echoed events: ignore
                     }
                 }
-                Some(Ok(Message::Ping(p))) => { let _ = ws.send(Message::Pong(p)).await; }
-                Some(Ok(_)) => { /* binary / pong */ }
+                Some(Ok(Message::Ping(p))) => {
+                    last_rx = tokio::time::Instant::now();
+                    let _ = ws.send(Message::Pong(p)).await;
+                }
+                Some(Ok(_)) => {
+                    last_rx = tokio::time::Instant::now();
+                }
                 Some(Err(e)) => { tracing::warn!("[relay] frame err: {}", e); break; }
                 None => break,
             }
@@ -180,6 +204,7 @@ async fn handle_cmd(
                             "container_id": s.container_id,
                             "name": s.name,
                             "game_type": s.game_type,
+                            "idle_stop_minutes": s.idle_stop_minutes,
                         })
                     })
                     .collect();
@@ -391,6 +416,55 @@ async fn handle_cmd(
             }
             match backend.delete_schedule(sid).await {
                 Ok(()) => cmd_result(&out, &rid, &cmd, &target, true, None),
+                Err(e) => cmd_result(&out, &rid, &cmd, &target, false, Some(e.to_string())),
+            }
+        }
+
+        // ----- players, metrics & optional idle auto-stop over relay ----------
+        "server.players_list" => match backend.list_players(&target).await {
+            Ok(players) => {
+                let _ = out.send(
+                    json!({ "type": "event", "kind": "players_snapshot", "request_id": rid, "target": target, "players": players })
+                        .to_string(),
+                );
+            }
+            Err(e) => cmd_result(&out, &rid, &cmd, &target, false, Some(e.to_string())),
+        },
+
+        "server.player_action" => {
+            match args
+                .get("action")
+                .and_then(|v| serde_json::from_value::<PlayerAction>(v.clone()).ok())
+            {
+                Some(action) => match backend.player_action(&target, action).await {
+                    Ok(()) => cmd_result(&out, &rid, &cmd, &target, true, None),
+                    Err(e) => cmd_result(&out, &rid, &cmd, &target, false, Some(e.to_string())),
+                },
+                None => cmd_result(&out, &rid, &cmd, &target, false, Some("invalid player action".into())),
+            }
+        }
+
+        "server.metrics" => {
+            let default_since = chrono::Utc::now().timestamp_millis() - 6 * 3_600_000;
+            let since = args.get("since").and_then(Value::as_i64).unwrap_or(default_since);
+            match backend.query_metrics(&target, since).await {
+                Ok(points) => {
+                    let _ = out.send(
+                        json!({ "type": "event", "kind": "metrics_snapshot", "request_id": rid, "target": target, "points": points })
+                            .to_string(),
+                    );
+                }
+                Err(e) => cmd_result(&out, &rid, &cmd, &target, false, Some(e.to_string())),
+            }
+        }
+
+        "server.set_idle_stop" => {
+            let minutes = args
+                .get("minutes")
+                .and_then(Value::as_u64)
+                .and_then(|m| u32::try_from(m).ok());
+            match backend.set_idle_stop(&target, minutes).await {
+                Ok(_) => cmd_result(&out, &rid, &cmd, &target, true, None),
                 Err(e) => cmd_result(&out, &rid, &cmd, &target, false, Some(e.to_string())),
             }
         }

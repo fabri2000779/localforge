@@ -181,6 +181,9 @@ pub struct Server {
     /// Crash-watcher behaviour on an unexpected container exit (defaults to `OnCrash`).
     #[serde(default)]
     pub restart_policy: RestartPolicy,
+    /// Optional idle auto-stop timeout in minutes (`None` = disabled, default).
+    #[serde(default)]
+    pub idle_stop_minutes: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -297,6 +300,9 @@ pub struct CreateServerRequest {
     pub port: Option<u16>,
     pub config: Option<HashMap<String, String>>,
     pub memory_mb: Option<u32>,
+    /// Optional idle auto-stop timeout in minutes (`None` = disabled, default).
+    #[serde(default)]
+    pub idle_stop_minutes: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

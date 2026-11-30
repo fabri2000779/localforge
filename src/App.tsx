@@ -19,6 +19,7 @@ import { SyncKeyDialog } from './components/SyncKeyDialog';
 import { UpdateChecker } from './components/UpdateChecker';
 import { OnboardingWizard } from './components/OnboardingWizard';
 import { AppDialog } from './components/AppDialog';
+import { CommandPalette } from './components/CommandPalette';
 import './App.css';
 
 const Servers = lazy(() => import('./pages/Servers').then((m) => ({ default: m.Servers })));
@@ -41,9 +42,16 @@ function App() {
     fetchGames();
     // Auth is optional; never block the app on it.
     void hydrateAuth();
+    let cancelled = false;
     let unsubscribe: (() => void) | null = null;
-    subscribeToAuthEvents().then((fn) => { unsubscribe = fn; });
-    return () => { if (unsubscribe) unsubscribe(); };
+    subscribeToAuthEvents().then((fn) => {
+      if (cancelled) fn();
+      else unsubscribe = fn;
+    });
+    return () => {
+      cancelled = true;
+      if (unsubscribe) unsubscribe();
+    };
   }, [checkStatus, fetchGames, hydrateAuth, subscribeToAuthEvents]);
 
   useEffect(() => {
@@ -94,6 +102,7 @@ function App() {
         <MachineNameDialog />
         <OnboardingWizard />
         <UpdateChecker />
+        <CommandPalette />
         <AppDialog />
       </div>
     </BrowserRouter>

@@ -7,7 +7,8 @@ export type AuditAction =
   | 'server.restart'
   | 'server.delete'
   | 'server.send_command'
-  | 'server.update_config';
+  | 'server.update_config'
+  | 'server.set_idle_stop';
 
 export function emitAudit(
   action: AuditAction,

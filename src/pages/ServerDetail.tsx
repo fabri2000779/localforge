@@ -1,9 +1,10 @@
-import { useEffect, useState, useRef } from 'react';
+import { useEffect, useState, useRef, useMemo } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import {
   ArrowLeft, Play, Square, Trash2, RefreshCw, Send, Folder,
   Cpu, HardDrive, Terminal, Settings, RotateCcw, Copy,
-  Clock, Network, FolderOpen, Check, Save, Globe, Wifi, ExternalLink, Key, Archive, Activity, Users, QrCode, X
+  Clock, Network, FolderOpen, Check, Save, Globe, Wifi, ExternalLink, Key, Archive, Activity, Users, QrCode, X,
+  Search, Package, Moon, FileText, Plus
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { appAlert, appConfirm, appPrompt } from '../stores/dialogStore';
@@ -15,7 +16,12 @@ import { findGameConfig } from '../utils/gameTypes';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-shell';
-import { ConsoleOutput } from '../components/ConsoleOutput';
+import {
+  ConsoleOutput,
+  classifyLogLevel,
+  stripAnsi,
+  type ConsoleEntry,
+} from '../components/ConsoleOutput';
 import { DeleteConfirmDialog } from '../components/DeleteConfirmDialog';
 import { GameIcon } from '../components/GameIcon';
 import { FileManager } from '../components/FileManager';
@@ -23,16 +29,60 @@ import { BackupsPanel } from '../components/BackupsPanel';
 import { SchedulesPanel } from '../components/SchedulesPanel';
 import { MetricsPanel } from '../components/MetricsPanel';
 import { PlayersPanel } from '../components/PlayersPanel';
+import { ModsPanel } from '../components/ModsPanel';
+import { PublicStatusSection } from '../components/PublicStatusSection';
 import { useEscapeClose } from '../hooks/useEscapeClose';
 import { describeError } from '../utils/errors';
 
-type TabType = 'console' | 'files' | 'network' | 'players' | 'backups' | 'schedules' | 'metrics' | 'settings';
+type TabType = 'console' | 'files' | 'mods' | 'network' | 'players' | 'backups' | 'schedules' | 'metrics' | 'settings';
 
-/** Games whose live roster + moderation the backend currently adapts. */
+/** Games whose live roster + moderation + optional idle auto-stop the backend currently adapts. */
 const PLAYER_ADMIN_GAMES = new Set(['minecraft-java']);
+const MODRINTH_GAMES = new Set(['minecraft-java']);
 
 /** Cap for the in-memory console buffer (mirrors serverStore). */
 const MAX_CONSOLE_LINES = 2000;
+
+/** Session-wide public IP cache so navigating between servers doesn't re-hit api.ipify.org. */
+let cachedPublicIp: string | null = null;
+let publicIpPromise: Promise<string> | null = null;
+
+function fetchCachedPublicIp(): Promise<string> {
+  if (cachedPublicIp !== null) return Promise.resolve(cachedPublicIp);
+  if (!publicIpPromise) {
+    publicIpPromise = fetch('https://api.ipify.org?format=json')
+      .then((res) => res.json())
+      .then((data: { ip?: string }) => {
+        cachedPublicIp = data.ip ?? '';
+        return cachedPublicIp;
+      })
+      .catch(() => {
+        publicIpPromise = null;
+        return '';
+      });
+  }
+  return publicIpPromise;
+}
+
+const DEFAULT_MC_MACROS = ['list', 'save-all', 'whitelist reload', 'time set day'];
+const DEFAULT_GENERIC_MACROS = ['help', 'status'];
+
+function loadMacros(gameType: string): string[] {
+  try {
+    const raw = localStorage.getItem(`lf_console_macros:${gameType}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.every((x) => typeof x === 'string')) return parsed;
+    }
+  } catch { /* ignore */ }
+  return gameType === 'minecraft-java' ? DEFAULT_MC_MACROS : DEFAULT_GENERIC_MACROS;
+}
+
+function saveMacros(gameType: string, macros: string[]) {
+  try {
+    localStorage.setItem(`lf_console_macros:${gameType}`, JSON.stringify(macros));
+  } catch { /* ignore */ }
+}
 
 export function ServerDetail() {
   const { id } = useParams<{ id: string }>();
@@ -50,6 +100,7 @@ export function ServerDetail() {
   const deleteServer = useServerStore((s) => s.deleteServer);
   const sendCommand = useServerStore((s) => s.sendCommand);
   const updateServerConfig = useServerStore((s) => s.updateServerConfig);
+  const setServerIdleStop = useServerStore((s) => s.setServerIdleStop);
   const reinstallServer = useServerStore((s) => s.reinstallServer);
   const updateServerGame = useServerStore((s) => s.updateServerGame);
 
@@ -72,11 +123,17 @@ export function ServerDetail() {
 
   const [activeTab, setActiveTab] = useState<TabType>('console');
   const [command, setCommand] = useState('');
-  const [logs, setLogs] = useState<string[]>([]);
+  const [logs, setLogs] = useState<ConsoleEntry[]>([]);
+  const [logSearch, setLogSearch] = useState('');
+  const [logLevelFilter, setLogLevelFilter] = useState<'all' | 'error' | 'warn'>('all');
   const [isStreaming, setIsStreaming] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
   const userScrolledRef = useRef(false);
   const lastLogCountRef = useRef(0);
+  const nextLogIdRef = useRef(1);
+  const pendingLogsRef = useRef<string[]>([]);
+  const rafIdRef = useRef<number | null>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const [commandHistory, setCommandHistory] = useState<string[]>([]);
   const [historyIndex, setHistoryIndex] = useState(-1);
   const [uptime, setUptime] = useState<string>('');
@@ -85,13 +142,17 @@ export function ServerDetail() {
   const [isEditingConfig, setIsEditingConfig] = useState(false);
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
   const [configSaved, setConfigSaved] = useState(false);
-  const [publicIP, setPublicIP] = useState<string>('');
+  const [idleSaving, setIdleSaving] = useState(false);
+  const [idleSaved, setIdleSaved] = useState(false);
+  const [idleEnabledDraft, setIdleEnabledDraft] = useState<boolean | null>(null);
+  const [idleMinutesDraft, setIdleMinutesDraft] = useState<number | null>(null);
+  const [publicIP, setPublicIP] = useState<string>(() => cachedPublicIp ?? '');
   const [shareOpen, setShareOpen] = useState(false);
   const [oauthUrl, setOauthUrl] = useState<string | null>(null);
   const [oauthCode, setOauthCode] = useState<string | null>(null);
   const [oauthDismissed, setOauthDismissed] = useState(false);
   const [diskUsage, setDiskUsage] = useState<number>(0);
-  
+
   const consoleRef = useRef<HTMLDivElement>(null);
   const consoleEndRef = useRef<HTMLDivElement>(null);
   const unlistenRef = useRef<(() => void) | null>(null);
@@ -99,14 +160,55 @@ export function ServerDetail() {
 
   const server = servers.find((s) => s.id === id);
   const gameConfig = server ? findGameConfig(games, server.game_type) : null;
+  const gameTypeKey = server?.game_type ?? 'default';
+  const [macrosByGame, setMacrosByGame] = useState<Record<string, string[]>>({});
+  const macros = macrosByGame[gameTypeKey] ?? loadMacros(gameTypeKey);
 
-  // Fetch public IP
+  const appendLines = (lines: string[], replace = false) => {
+    if (replace) {
+      nextLogIdRef.current = 1;
+      const entries = lines.slice(-MAX_CONSOLE_LINES).map((text) => ({
+        id: nextLogIdRef.current++,
+        text,
+      }));
+      setLogs(entries);
+      return;
+    }
+    setLogs((prev) => {
+      const additions = lines.map((text) => ({
+        id: nextLogIdRef.current++,
+        text,
+      }));
+      const next = [...prev, ...additions];
+      return next.length > MAX_CONSOLE_LINES ? next.slice(-MAX_CONSOLE_LINES) : next;
+    });
+  };
+
+  // Fetch public IP once per session, and skip entirely on remote VPS nodes (we already know their host).
   useEffect(() => {
-    fetch('https://api.ipify.org?format=json')
-      .then(res => res.json())
-      .then(data => setPublicIP(data.ip))
-      .catch(() => setPublicIP(''));
-  }, []);
+    if (isRemoteNode || cachedPublicIp !== null) return;
+    let cancelled = false;
+    void fetchCachedPublicIp().then((ip) => {
+      if (!cancelled) setPublicIP(ip);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isRemoteNode]);
+
+  // Ctrl+F focuses the console search bar when viewing Console.
+  useEffect(() => {
+    if (activeTab !== 'console') return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [activeTab]);
 
   // Fetch disk usage
   useEffect(() => {
@@ -138,7 +240,7 @@ export function ServerDetail() {
       if (isSubUser) return;
       try {
         const response = await invoke<{ logs: string[] }>('get_server_logs', { serverId: id, lines: 500, nodeId: activeNodeId });
-        setLogs(response.logs);
+        appendLines(response.logs, true);
       } catch (e) {
         console.error('[ServerDetail] Failed to fetch logs:', e);
       }
@@ -146,15 +248,23 @@ export function ServerDetail() {
 
     // `cancelled` guards a listen() that resolves after cleanup.
     let cancelled = false;
+    const flushPendingLogs = () => {
+      rafIdRef.current = null;
+      if (pendingLogsRef.current.length === 0) return;
+      const batch = pendingLogsRef.current;
+      pendingLogsRef.current = [];
+      appendLines(batch, false);
+    };
+
     const setupStreaming = async () => {
       try {
         const unlisten = await listen<{ server_id: string; line: string }>('server-log', (event) => {
           if (event.payload.server_id === id) {
-            // Cap the buffer (see serverStore).
-            setLogs((prev) => {
-              const next = [...prev, event.payload.line];
-              return next.length > MAX_CONSOLE_LINES ? next.slice(-MAX_CONSOLE_LINES) : next;
-            });
+            // Batch incoming lines per animation frame so heavy startup bursts stay smooth.
+            pendingLogsRef.current.push(event.payload.line);
+            if (rafIdRef.current === null) {
+              rafIdRef.current = requestAnimationFrame(flushPendingLogs);
+            }
           }
         });
         if (cancelled) {
@@ -188,6 +298,11 @@ export function ServerDetail() {
 
     return () => {
       cancelled = true;
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      pendingLogsRef.current = [];
       if (unlistenRef.current) {
         unlistenRef.current();
         unlistenRef.current = null;
@@ -290,10 +405,8 @@ export function ServerDetail() {
     if (oauthDismissed || oauthUrl) return;
     
     const recentLogs = logs.slice(-30).reverse();
-    for (const line of recentLogs) {
-      const cleanLine = line
-        .replace(/\x1b\[[0-9;]*m/g, '')
-        .replace(/\u001b\[[0-9;]*m/g, '')
+    for (const entry of recentLogs) {
+      const cleanLine = stripAnsi(entry.text)
         .replace(/[\x00-\x1F]/g, '');
       
       // Hytale device-auth URL with user_code.
@@ -341,6 +454,24 @@ export function ServerDetail() {
     setTimeout(() => setCopied(null), 2000);
   };
 
+  const errorCount = useMemo(
+    () => logs.reduce((acc, e) => acc + (classifyLogLevel(e.text) === 'error' ? 1 : 0), 0),
+    [logs],
+  );
+  const warnCount = useMemo(
+    () => logs.reduce((acc, e) => acc + (classifyLogLevel(e.text) === 'warn' ? 1 : 0), 0),
+    [logs],
+  );
+  const filteredLogs = useMemo(() => {
+    const q = logSearch.trim().toLowerCase();
+    if (logLevelFilter === 'all' && !q) return logs;
+    return logs.filter((e) => {
+      if (logLevelFilter !== 'all' && classifyLogLevel(e.text) !== logLevelFilter) return false;
+      if (q && !stripAnsi(e.text).toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [logs, logSearch, logLevelFilter]);
+
   if (!server) {
     return (
       <div className="animate-fade-in">
@@ -356,14 +487,68 @@ export function ServerDetail() {
     );
   }
 
+  const runConsoleCommand = async (rawCmd: string) => {
+    const cmd = rawCmd.trim();
+    if (!cmd || !canOperate) return;
+    setCommandHistory((prev) => [...prev.filter((c) => c !== cmd), cmd]);
+    setHistoryIndex(-1);
+    appendLines([`> ${cmd}`]);
+    await sendCommand(server.id, cmd);
+  };
+
   const handleSendCommand = async () => {
     if (!command.trim() || !canOperate) return;
     const cmd = command.trim();
-    setCommandHistory(prev => [...prev.filter(c => c !== cmd), cmd]);
-    setHistoryIndex(-1);
-    setLogs(prev => [...prev, `> ${cmd}`]);
     setCommand('');
-    await sendCommand(server.id, cmd);
+    await runConsoleCommand(cmd);
+  };
+
+  const handleAddMacro = async () => {
+    const nextCmd = await appPrompt({
+      title: 'Add quick command macro',
+      message: 'Saved locally for this game type. Click a macro chip to send it immediately.',
+      label: 'Console command',
+      defaultValue: '',
+      confirmLabel: 'Add',
+    });
+    const trimmed = nextCmd?.trim();
+    if (!trimmed) return;
+    const updated = [...macros.filter((m) => m !== trimmed), trimmed];
+    saveMacros(gameTypeKey, updated);
+    setMacrosByGame((prev) => ({ ...prev, [gameTypeKey]: updated }));
+  };
+
+  const handleRemoveMacro = (targetCmd: string) => {
+    const updated = macros.filter((m) => m !== targetCmd);
+    saveMacros(gameTypeKey, updated);
+    setMacrosByGame((prev) => ({ ...prev, [gameTypeKey]: updated }));
+  };
+
+  const handleCopyDiagnosticReport = async () => {
+    const safeConfig = Object.fromEntries(
+      Object.entries(server.config).map(([k, v]) => [
+        k,
+        /pass|secret|token|key|rcon/i.test(k) ? '[REDACTED]' : v,
+      ]),
+    );
+    const tail = logs
+      .slice(-100)
+      .map((e) => stripAnsi(e.text))
+      .join('\n');
+    const report = [
+      `# LocalForge Diagnostic Report`,
+      `Server: ${server.name} (${server.id})`,
+      `Game: ${gameConfig?.name || server.game_type} (${server.game_type})`,
+      `Status: ${server.status}`,
+      `Port: ${server.port} | RAM limit: ${server.memory_mb} MB | Idle auto-stop: ${server.idle_stop_minutes ? `${server.idle_stop_minutes}m` : 'off'}`,
+      `Config: ${JSON.stringify(safeConfig)}`,
+      ``,
+      `## Last ${Math.min(logs.length, 100)} log lines`,
+      '```',
+      tail || '(no logs)',
+      '```',
+    ].join('\n');
+    await copyToClipboard(report, 'diag');
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -401,14 +586,14 @@ export function ServerDetail() {
   };
 
   const handleStop = async () => {
-    setLogs(['Stopping server...']);
+    appendLines(['Stopping server...'], true);
     setOauthUrl(null);
     setOauthCode(null);
     await stopServer(server.id);
   };
 
   const handleRestart = async () => {
-    setLogs(['Restarting server...']);
+    appendLines(['Restarting server...'], true);
     // Only start if the stop succeeded (the store swallows its own errors).
     const stopped = await stopServer(server.id);
     if (!stopped) return;
@@ -426,7 +611,7 @@ export function ServerDetail() {
     if (isSubUser) return;
     try {
       const response = await invoke<{ logs: string[] }>('get_server_logs', { serverId: server.id, lines: 500, nodeId: activeNodeId });
-      setLogs(response.logs);
+      appendLines(response.logs, true);
       await invoke('attach_server', { serverId: server.id, nodeId: activeNodeId });
     } catch (e) {
       console.error('Refresh failed:', e);
@@ -556,8 +741,10 @@ export function ServerDetail() {
 
       {shareOpen && (
         <ShareServerModal
+          serverId={server.id}
           serverName={server.name}
           gameName={gameConfig?.name || server.game_type}
+          serverStatus={server.status}
           localAddress={serverAddress}
           publicAddress={publicAddress}
           onCopy={(addr) => copyToClipboard(addr, 'share')}
@@ -851,6 +1038,18 @@ export function ServerDetail() {
         >
           <Folder size={18} /> Files
         </button>
+        {MODRINTH_GAMES.has(server.game_type) && (
+          <button
+            onClick={() => setActiveTab('mods')}
+            className={`px-4 py-2 rounded-lg font-medium transition-colors flex items-center gap-2 ${
+              activeTab === 'mods'
+                ? 'bg-orange-500/15 text-orange-200'
+                : 'text-zinc-400 hover:text-white hover:bg-zinc-800/50'
+            }`}
+          >
+            <Package size={18} /> Mods
+          </button>
+        )}
         <button
           onClick={() => setActiveTab('network')}
           className={`px-4 py-2 rounded-lg font-medium transition-colors flex items-center gap-2 ${
@@ -918,26 +1117,101 @@ export function ServerDetail() {
       {/* Tab Content */}
       {activeTab === 'console' && (
         <div className="card p-0 overflow-hidden">
-          <div className="console-toolbar">
+          <div className="console-toolbar flex-wrap gap-y-2">
             <Terminal size={16} className="text-zinc-400 mr-2" />
             <span className="text-sm font-medium text-zinc-300">Console</span>
-            
+
             {server.status === 'running' && (
               <span className={`ml-2 text-xs flex items-center gap-1 ${isStreaming ? 'text-green-500' : 'text-yellow-500'}`}>
                 <span className={`w-1.5 h-1.5 rounded-full ${isStreaming ? 'bg-green-500 animate-pulse' : 'bg-yellow-500'}`}></span>
                 {isStreaming ? 'Live' : 'Connecting...'}
               </span>
             )}
-            
+
+            {/* Filter pills */}
+            <div className="flex items-center gap-1 ml-3">
+              <button
+                type="button"
+                onClick={() => setLogLevelFilter('all')}
+                className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${
+                  logLevelFilter === 'all' ? 'bg-zinc-700 text-white' : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                All
+              </button>
+              <button
+                type="button"
+                onClick={() => setLogLevelFilter((f) => (f === 'error' ? 'all' : 'error'))}
+                className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${
+                  logLevelFilter === 'error'
+                    ? 'bg-red-500/25 text-red-200'
+                    : errorCount > 0
+                      ? 'text-red-400 hover:bg-red-500/15'
+                      : 'text-zinc-500 hover:text-zinc-300'
+                }`}
+              >
+                Errors{errorCount > 0 ? ` (${errorCount})` : ''}
+              </button>
+              <button
+                type="button"
+                onClick={() => setLogLevelFilter((f) => (f === 'warn' ? 'all' : 'warn'))}
+                className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${
+                  logLevelFilter === 'warn'
+                    ? 'bg-yellow-500/25 text-yellow-200'
+                    : warnCount > 0
+                      ? 'text-yellow-400 hover:bg-yellow-500/15'
+                      : 'text-zinc-500 hover:text-zinc-300'
+                }`}
+              >
+                Warns{warnCount > 0 ? ` (${warnCount})` : ''}
+              </button>
+            </div>
+
             <div className="flex-1" />
-            
-            <span className="text-xs text-zinc-500 mr-3">{logs.length} lines</span>
-            
+
+            {/* Search bar */}
+            <div className="relative flex items-center mr-2">
+              <Search size={12} className="absolute left-2 text-zinc-500 pointer-events-none" />
+              <input
+                ref={searchInputRef}
+                type="text"
+                value={logSearch}
+                onChange={(e) => setLogSearch(e.target.value)}
+                placeholder="Filter logs (Ctrl+F)…"
+                className="bg-zinc-900/90 border border-zinc-700/80 rounded-md pl-6 pr-6 py-0.5 text-xs text-zinc-200 placeholder-zinc-500 w-44 focus:outline-none focus:border-orange-500/60"
+              />
+              {logSearch && (
+                <button
+                  type="button"
+                  onClick={() => setLogSearch('')}
+                  className="absolute right-1.5 text-zinc-500 hover:text-white"
+                  title="Clear search"
+                >
+                  <X size={11} />
+                </button>
+              )}
+            </div>
+
+            <span className="text-xs text-zinc-500 mr-2 tabular-nums">
+              {filteredLogs.length === logs.length
+                ? `${logs.length} lines`
+                : `${filteredLogs.length}/${logs.length}`}
+            </span>
+
+            <button
+              type="button"
+              onClick={() => void handleCopyDiagnosticReport()}
+              className="console-toolbar-btn inline-flex items-center gap-1"
+              title="Copy sanitized diagnostic report + last 100 log lines"
+            >
+              {copied === 'diag' ? <Check size={12} className="text-emerald-400" /> : <FileText size={12} />}
+              {copied === 'diag' ? 'Copied' : 'Report'}
+            </button>
             <button onClick={handleClearLogs} className="console-toolbar-btn">Clear</button>
             <button onClick={handleRefresh} className="console-toolbar-btn">Refresh</button>
-            
+
             {!autoScroll && (
-              <button 
+              <button
                 onClick={() => {
                   userScrolledRef.current = false;
                   setAutoScroll(true);
@@ -951,41 +1225,86 @@ export function ServerDetail() {
           </div>
 
           <ConsoleOutput
-            logs={logs}
+            logs={filteredLogs}
             consoleRef={consoleRef}
             consoleEndRef={consoleEndRef}
             onScroll={handleScroll}
+            highlightQuery={logSearch.trim()}
             emptyMessage={
-              server.status === 'running' 
-                ? 'Waiting for logs...' 
-                : server.status === 'stopping'
-                  ? 'Stopping server...'
-                  : 'Server is stopped. Press Start to begin.'
+              logs.length > 0
+                ? 'No log lines match the current filter.'
+                : server.status === 'running'
+                  ? 'Waiting for logs...'
+                  : server.status === 'stopping'
+                    ? 'Stopping server...'
+                    : 'Server is stopped. Press Start to begin.'
             }
           />
 
           {server.status === 'running' && gameConfig?.console && (
-            <div className="console-input-wrapper">
-              <span className="text-green-500">❯</span>
-              <input
-                ref={inputRef}
-                type="text"
-                value={command}
-                onChange={(e) => setCommand(e.target.value)}
-                onKeyDown={handleKeyDown}
-                className="console-input"
-                placeholder="Type a command... (↑↓ for history)"
-              />
-              <button
-                onClick={handleSendCommand}
-                disabled={!command.trim() || !canOperate}
-                className="text-zinc-500 hover:text-white disabled:opacity-30 transition-colors"
-              >
-                <Send size={16} />
-              </button>
-            </div>
+            <>
+              {/* Quick command macros bar */}
+              {canOperate && (
+                <div className="flex items-center gap-1.5 px-3 py-1.5 border-t border-zinc-800/80 bg-zinc-950/50 overflow-x-auto">
+                  <span className="text-[10.5px] uppercase tracking-wider text-zinc-500 font-semibold shrink-0 mr-1">
+                    Macros
+                  </span>
+                  {macros.map((m) => (
+                    <span
+                      key={m}
+                      className="inline-flex items-center rounded-md bg-zinc-800/80 border border-zinc-700/70 text-[11.5px] font-mono text-zinc-200 shrink-0 overflow-hidden"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => void runConsoleCommand(m)}
+                        className="px-2 py-0.5 hover:bg-orange-500/20 hover:text-orange-200 transition-colors"
+                        title={`Send "${m}"`}
+                      >
+                        {m}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveMacro(m)}
+                        className="px-1 py-0.5 text-zinc-500 hover:text-red-400 hover:bg-zinc-700/60 transition-colors"
+                        title="Remove macro"
+                      >
+                        <X size={10} />
+                      </button>
+                    </span>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => void handleAddMacro()}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-dashed border-zinc-700 text-[11px] text-zinc-400 hover:text-white hover:border-zinc-500 transition-colors shrink-0"
+                    title="Add quick command macro"
+                  >
+                    <Plus size={10} /> Add
+                  </button>
+                </div>
+              )}
+
+              <div className="console-input-wrapper">
+                <span className="text-green-500">❯</span>
+                <input
+                  ref={inputRef}
+                  type="text"
+                  value={command}
+                  onChange={(e) => setCommand(e.target.value)}
+                  onKeyDown={handleKeyDown}
+                  className="console-input"
+                  placeholder="Type a command... (↑↓ for history)"
+                />
+                <button
+                  onClick={handleSendCommand}
+                  disabled={!command.trim() || !canOperate}
+                  className="text-zinc-500 hover:text-white disabled:opacity-30 transition-colors"
+                >
+                  <Send size={16} />
+                </button>
+              </div>
+            </>
           )}
-          
+
           {server.status === 'running' && !gameConfig?.console && (
             <div className="px-4 py-3 border-t border-zinc-800 text-sm text-zinc-500 flex items-center gap-2">
               <Terminal size={16} />
@@ -997,11 +1316,20 @@ export function ServerDetail() {
 
       {activeTab === 'files' && (
         <div className="h-[600px]">
-          <FileManager 
-            rootPath={String(server.data_path)} 
+          <FileManager
+            rootPath={String(server.data_path)}
             serverName={server.name}
           />
         </div>
+      )}
+
+      {activeTab === 'mods' && MODRINTH_GAMES.has(server.game_type) && (
+        <ModsPanel
+          serverId={server.id}
+          nodeId={activeNodeId}
+          serverConfig={server.config}
+          canEdit={canOperate}
+        />
       )}
 
       {activeTab === 'network' && (
@@ -1095,7 +1423,7 @@ export function ServerDetail() {
       )}
 
       {activeTab === 'metrics' && (
-        <MetricsPanel serverId={id!} nodeId={activeNodeId} />
+        <MetricsPanel serverId={id!} nodeId={activeNodeId} memoryLimitMb={server.memory_mb} />
       )}
 
       {activeTab === 'players' && (
@@ -1194,6 +1522,117 @@ export function ServerDetail() {
             </div>
           </div>
           
+          {/* Optional Idle Auto-Stop (Hibernation) — off by default */}
+          {PLAYER_ADMIN_GAMES.has(server.game_type) && (
+            <div className="card">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <h3 className="text-lg font-semibold flex items-center gap-2">
+                    <Moon size={18} className="text-sky-400" /> Auto-Stop When Idle (Optional)
+                  </h3>
+                  <p className="text-sm text-zinc-400 mt-1">
+                    Disabled by default. When turned on, gracefully stops this server after no players have been online for the configured duration (with a 1-minute in-game warning).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={idleEnabledDraft ?? Boolean(server.idle_stop_minutes && server.idle_stop_minutes > 0)}
+                  disabled={!canAdmin}
+                  onClick={() => {
+                    const currentEnabled = idleEnabledDraft ?? Boolean(server.idle_stop_minutes && server.idle_stop_minutes > 0);
+                    setIdleEnabledDraft(!currentEnabled);
+                    if (!currentEnabled && idleMinutesDraft === null) {
+                      setIdleMinutesDraft(server.idle_stop_minutes || 30);
+                    }
+                  }}
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${
+                    (idleEnabledDraft ?? Boolean(server.idle_stop_minutes && server.idle_stop_minutes > 0))
+                      ? 'bg-orange-500'
+                      : 'bg-zinc-700'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                      (idleEnabledDraft ?? Boolean(server.idle_stop_minutes && server.idle_stop_minutes > 0))
+                        ? 'translate-x-6'
+                        : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {(idleEnabledDraft ?? Boolean(server.idle_stop_minutes && server.idle_stop_minutes > 0)) && (
+                <div className="mt-4 flex items-center gap-2 flex-wrap">
+                  {[15, 30, 60, 120].map((m) => {
+                    const activeVal = idleMinutesDraft ?? (server.idle_stop_minutes || 30);
+                    return (
+                      <button
+                        key={m}
+                        type="button"
+                        disabled={!canAdmin}
+                        onClick={() => setIdleMinutesDraft(m)}
+                        className={`px-3 py-1.5 rounded-md text-xs font-medium border transition-colors ${
+                          activeVal === m
+                            ? 'bg-orange-500/20 border-orange-500/50 text-orange-200'
+                            : 'bg-zinc-800/60 border-zinc-700 text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        {m < 60 ? `${m} min` : `${m / 60}h`}
+                      </button>
+                    );
+                  })}
+                  <div className="flex items-center gap-1.5 ml-1">
+                    <input
+                      type="number"
+                      min={1}
+                      max={1440}
+                      disabled={!canAdmin}
+                      value={idleMinutesDraft ?? (server.idle_stop_minutes || 30)}
+                      onChange={(e) =>
+                        setIdleMinutesDraft(Math.max(1, Math.min(1440, parseInt(e.target.value) || 1)))
+                      }
+                      className="input !w-20 !py-1.5 text-xs"
+                      aria-label="Idle timeout in minutes"
+                    />
+                    <span className="text-xs text-zinc-400">minutes</span>
+                  </div>
+                </div>
+              )}
+
+              <div className="mt-4 flex items-center gap-3">
+                <button
+                  type="button"
+                  disabled={!canAdmin || idleSaving}
+                  onClick={async () => {
+                    setIdleSaving(true);
+                    const enabled = idleEnabledDraft ?? Boolean(server.idle_stop_minutes && server.idle_stop_minutes > 0);
+                    const mins = enabled ? (idleMinutesDraft ?? (server.idle_stop_minutes || 30)) : null;
+                    const ok = await setServerIdleStop(server.id, mins);
+                    setIdleSaving(false);
+                    if (ok) {
+                      setIdleEnabledDraft(null);
+                      setIdleMinutesDraft(null);
+                      setIdleSaved(true);
+                      setTimeout(() => setIdleSaved(false), 2500);
+                    }
+                  }}
+                  className="btn btn-primary btn-sm"
+                >
+                  <Save size={14} /> {idleSaving ? 'Saving…' : 'Save Auto-Stop Setting'}
+                </button>
+                {idleSaved && (
+                  <span className="text-xs text-emerald-400 flex items-center gap-1">
+                    <Check size={13} /> Saved
+                  </span>
+                )}
+                <span className="text-xs text-zinc-500 ml-auto">
+                  Current: {server.idle_stop_minutes ? `Stops after ${server.idle_stop_minutes} min empty` : 'Off'}
+                </span>
+              </div>
+            </div>
+          )}
+
           {/* Maintenance */}
           {gameConfig?.install_script && (
             <div className="card">
@@ -1271,12 +1710,14 @@ export function ServerDetail() {
   );
 }
 
-/** Share dialog: a scannable QR + copyable address so friends can join. */
+/** Share dialog: a scannable QR + copyable address + optional public status page. */
 function ShareServerModal({
-  serverName, gameName, localAddress, publicAddress, onCopy, copied, onClose,
+  serverId, serverName, gameName, serverStatus, localAddress, publicAddress, onCopy, copied, onClose,
 }: {
+  serverId: string;
   serverName: string;
   gameName: string;
+  serverStatus: string;
   localAddress: string;
   publicAddress: string;
   onCopy: (addr: string) => void;
@@ -1347,6 +1788,14 @@ function ShareServerModal({
             ? 'Friends scan this or paste the address into the game. Public access needs the port forwarded on your router.'
             : 'Players on your local network scan this or paste the address into the game.'}
         </p>
+
+        <PublicStatusSection
+          serverId={serverId}
+          serverName={serverName}
+          gameName={gameName}
+          serverStatus={serverStatus}
+          connectAddress={publicAddress || localAddress}
+        />
       </div>
     </div>
   );

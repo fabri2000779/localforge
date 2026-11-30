@@ -39,7 +39,11 @@ export function WebhooksPanel() {
   }, []);
 
   useEffect(() => {
-    void refresh();
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) void refresh();
+    });
+    return () => { cancelled = true; };
   }, [refresh]);
 
   async function remove(id: string) {

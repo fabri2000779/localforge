@@ -71,7 +71,13 @@ export function BackupsPanel({ serverId, nodeId }: { serverId: string; nodeId: s
     }
   }, []);
 
-  useEffect(() => { void loadTargets(); }, [loadTargets]);
+  useEffect(() => {
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) void loadTargets();
+    });
+    return () => { cancelled = true; };
+  }, [loadTargets]);
 
   // backup list
 
@@ -97,8 +103,13 @@ export function BackupsPanel({ serverId, nodeId }: { serverId: string; nodeId: s
   // Clear the previous bucket's rows the instant the target changes.
   useEffect(() => {
     selectedIdRef.current = selectedId;
-    setBackups([]);
-    if (selectedId) void refreshList();
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      setBackups([]);
+      if (selectedId) void refreshList();
+    });
+    return () => { cancelled = true; };
   }, [refreshList, selectedId]);
 
   // actions

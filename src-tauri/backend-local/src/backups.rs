@@ -55,6 +55,15 @@ fn bucket_for(target: &BackupTarget) -> Result<Bucket> {
 
 // Archive helpers (blocking; run via spawn_blocking).
 
+/// Deletes a temporary file automatically on drop so errors/cancellations never leak multi-GB archives.
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn archive_dir(src_dir: &Path) -> Result<PathBuf> {
     use flate2::write::GzEncoder;
     use flate2::Compression;
@@ -62,24 +71,84 @@ fn archive_dir(src_dir: &Path) -> Result<PathBuf> {
         "localforge-backup-{}.tar.gz",
         uuid::Uuid::new_v4()
     ));
-    let file = std::fs::File::create(&tmp).map_err(BackendError::io)?;
-    let enc = GzEncoder::new(file, Compression::default());
-    let mut builder = tar::Builder::new(enc);
-    // Archive the dir CONTENTS at the root so extraction lands directly in the data dir.
-    builder
-        .append_dir_all(".", src_dir)
-        .map_err(BackendError::io)?;
-    let enc = builder.into_inner().map_err(BackendError::io)?;
-    enc.finish().map_err(BackendError::io)?;
+    let res = (|| -> Result<()> {
+        let file = std::fs::File::create(&tmp).map_err(BackendError::io)?;
+        let enc = GzEncoder::new(file, Compression::default());
+        let mut builder = tar::Builder::new(enc);
+        // Archive the dir CONTENTS at the root so extraction lands directly in the data dir.
+        builder
+            .append_dir_all(".", src_dir)
+            .map_err(BackendError::io)?;
+        let enc = builder.into_inner().map_err(BackendError::io)?;
+        enc.finish().map_err(BackendError::io)?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(tmp)
 }
 
+/// Safely extract a `.tar.gz` backup into `dest_dir`, rejecting path traversal (`..` / absolute paths)
+/// and symlink/hardlink/special entries that could escape `dest_dir` or clobber host files.
 fn extract_into(archive: &Path, dest_dir: &Path) -> Result<()> {
     use flate2::read::GzDecoder;
+    use std::path::Component;
+
     std::fs::create_dir_all(dest_dir).map_err(BackendError::io)?;
+    let canonical_dest = std::fs::canonicalize(dest_dir).map_err(BackendError::io)?;
     let file = std::fs::File::open(archive).map_err(BackendError::io)?;
     let mut ar = tar::Archive::new(GzDecoder::new(file));
-    ar.unpack(dest_dir).map_err(BackendError::io)?;
+    ar.set_preserve_permissions(false);
+    ar.set_preserve_mtime(true);
+
+    for entry_res in ar.entries().map_err(BackendError::io)? {
+        let mut entry = entry_res.map_err(BackendError::io)?;
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            return Err(BackendError::invalid(
+                "backup archive contains an unsafe link entry",
+            ));
+        }
+        if !(entry_type.is_file() || entry_type.is_dir()) {
+            continue;
+        }
+
+        let raw_path = entry.path().map_err(BackendError::io)?;
+        let mut rel = PathBuf::new();
+        for comp in raw_path.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(part) => rel.push(part),
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(BackendError::invalid(
+                        "backup archive contains an unsafe path outside the data directory",
+                    ));
+                }
+            }
+        }
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+
+        let out_path = canonical_dest.join(&rel);
+        if !out_path.starts_with(&canonical_dest) {
+            return Err(BackendError::invalid(
+                "backup archive entry escapes destination directory",
+            ));
+        }
+
+        if entry_type.is_dir() {
+            std::fs::create_dir_all(&out_path).map_err(BackendError::io)?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent).map_err(BackendError::io)?;
+            }
+            let mut out_file = std::fs::File::create(&out_path).map_err(BackendError::io)?;
+            std::io::copy(&mut entry, &mut out_file).map_err(BackendError::io)?;
+        }
+    }
     Ok(())
 }
 
@@ -89,15 +158,15 @@ pub async fn upload(target: &BackupTarget, server_id: &str, data_path: &Path) ->
     let tmp = tokio::task::spawn_blocking(move || archive_dir(&src))
         .await
         .map_err(BackendError::other)??;
+    // Always remove the temporary archive, even on S3 config errors, I/O errors, or cancellation.
+    let _guard = TempFileGuard(tmp.clone());
 
     let stamp = chrono::Utc::now().format("%Y-%m-%dT%H-%M-%SZ").to_string();
     let key = format!("{}{}.tar.gz", server_prefix(server_id), stamp);
 
     let bucket = bucket_for(target)?;
     let mut reader = tokio::fs::File::open(&tmp).await.map_err(BackendError::io)?;
-    let put = bucket.put_object_stream(&mut reader, &key).await;
-    let _ = tokio::fs::remove_file(&tmp).await;
-    put.map_err(s3_err)?;
+    bucket.put_object_stream(&mut reader, &key).await.map_err(s3_err)?;
     Ok(key)
 }
 
@@ -170,4 +239,60 @@ pub async fn delete(target: &BackupTarget, server_id: &str, key: &str) -> Result
     let bucket = bucket_for(target)?;
     bucket.delete_object(key).await.map_err(s3_err)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+
+    fn make_archive_with_entry<F: FnOnce(&mut tar::Builder<GzEncoder<std::fs::File>>)>(
+        f: F,
+    ) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "lf-backup-test-{}.tar.gz",
+            uuid::Uuid::new_v4()
+        ));
+        let file = std::fs::File::create(&p).unwrap();
+        let enc = GzEncoder::new(file, Compression::default());
+        let mut builder = tar::Builder::new(enc);
+        f(&mut builder);
+        let enc = builder.into_inner().unwrap();
+        enc.finish().unwrap();
+        p
+    }
+
+    #[test]
+    fn extract_into_allows_normal_files() {
+        let archive = make_archive_with_entry(|b| {
+            let data = b"hello world";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, "world/level.dat", &data[..]).unwrap();
+        });
+        let dest = std::env::temp_dir().join(format!("lf-dest-{}", uuid::Uuid::new_v4()));
+        extract_into(&archive, &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join("world/level.dat")).unwrap(), "hello world");
+        let _ = std::fs::remove_file(archive);
+        let _ = std::fs::remove_dir_all(dest);
+    }
+
+    #[test]
+    fn extract_into_rejects_symlinks() {
+        let archive = make_archive_with_entry(|b| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            b.append_link(&mut h, "evil", "/etc/passwd").unwrap();
+        });
+        let dest = std::env::temp_dir().join(format!("lf-dest-{}", uuid::Uuid::new_v4()));
+        let err = extract_into(&archive, &dest).unwrap_err();
+        assert!(err.to_string().contains("link"));
+        let _ = std::fs::remove_file(archive);
+        let _ = std::fs::remove_dir_all(dest);
+    }
 }

@@ -210,7 +210,13 @@ export function BackupStoragePanel() {
     }
   }, []);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) void load();
+    });
+    return () => { cancelled = true; };
+  }, [load]);
 
   function handleAdded(t: OrgBackupTargetView) {
     setTargets((prev) => [...(prev ?? []), t]);

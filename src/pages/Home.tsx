@@ -10,22 +10,32 @@ import {
   ArrowRight,
   Sparkles,
   Activity,
+  AlertTriangle,
+  Terminal,
+  RotateCcw,
 } from 'lucide-react';
 import { useServerStore } from '../stores/serverStore';
 import { useGamesStore } from '../stores/gamesStore';
 import { useNodesStore } from '../stores/nodesStore';
+import { useCanAct, useDisplayedServers, useIsSubUser } from '../utils/subUser';
 import { ServerCard } from '../components/ServerCard';
 import { GameIcon } from '../components/GameIcon';
 
 export function Home() {
   const navigate = useNavigate();
-  const { servers } = useServerStore();
+  const servers = useDisplayedServers();
+  const isSubUser = useIsSubUser();
+  const canCreate = useCanAct('server.create');
+  const canOperate = useCanAct('server.start');
+  const { startServer, isLoading } = useServerStore();
   const { games } = useGamesStore();
-  const { nodes, clusterSummary, fetchNodes, fetchClusterSummary } =
+  const { nodes, activeNodeId, clusterSummary, fetchNodes, fetchClusterSummary } =
     useNodesStore();
 
+  const activeNode = nodes.find((n) => n.id === activeNodeId);
   const runningServers = servers.filter((s) => s.status === 'running');
   const stoppedServers = servers.filter((s) => s.status === 'stopped');
+  const attentionServers = servers.filter((s) => s.status === 'crashed' || s.status === 'error');
   const remoteNodes = nodes.filter((n) => n.kind.kind === 'remote');
 
   useEffect(() => {
@@ -51,14 +61,66 @@ export function Home() {
             remote nodes — without leaving the desktop.
           </p>
         </div>
-        <button
-          onClick={() => navigate('/servers/create')}
-          className="btn btn-primary hero-cta"
-        >
-          <Plus size={16} strokeWidth={2.2} />
-          New server
-        </button>
+        {canCreate && (
+          <button
+            onClick={() => navigate('/servers/create')}
+            className="btn btn-primary hero-cta"
+          >
+            <Plus size={16} strokeWidth={2.2} />
+            New server
+          </button>
+        )}
       </header>
+
+      {/* Needs Attention — crashed or errored servers surfaced immediately */}
+      {attentionServers.length > 0 && (
+        <section className="mb-8">
+          <div className="section-header">
+            <div className="section-title text-rose-300">
+              <AlertTriangle size={14} className="text-rose-400" />
+              Needs attention ({attentionServers.length})
+            </div>
+          </div>
+          <div className="space-y-2.5">
+            {attentionServers.map((s) => (
+              <div
+                key={s.id}
+                className="card border-rose-500/30 bg-rose-950/15 flex items-center justify-between gap-4 flex-wrap"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="status-dot status-error" />
+                    <span className="font-semibold text-slate-100 truncate">{s.name}</span>
+                    <span className="text-[10.5px] uppercase tracking-wider font-semibold px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300">
+                      {s.status}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Exited unexpectedly on port :{s.port}. Inspect console logs or restart it.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    onClick={() => navigate(`/servers/${s.id}`)}
+                    className="btn btn-secondary btn-sm"
+                  >
+                    <Terminal size={13} /> Console
+                  </button>
+                  {canOperate && (
+                    <button
+                      onClick={() => void startServer(s.id)}
+                      disabled={isLoading}
+                      className="btn btn-success btn-sm"
+                    >
+                      <RotateCcw size={13} /> Restart
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Overview — three stats wrapped in their own section so they
           read as a unit, not as three loose floating cards. */}
@@ -69,7 +131,7 @@ export function Home() {
             Overview
           </div>
           <span className="text-[11px] text-slate-500 font-medium">
-            Local Docker
+            {isSubUser ? 'Shared workspace' : (activeNode?.label ?? 'Local Docker')}
           </span>
         </div>
         <div className="overview-grid">

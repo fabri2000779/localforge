@@ -1,9 +1,10 @@
 //! Cron schedules persisted in `<data_root>/schedules.json` and fired by one per-process
 //! loop through the `NodeBackend` trait (desktop while open, agent 24/7).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Local, TimeZone};
@@ -32,7 +33,17 @@ fn save(data_root: &Path, list: &[Schedule]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, serde_json::to_string_pretty(list)?)
+    let tmp = path.with_extension(format!("json.tmp-{}", uuid::Uuid::new_v4()));
+    let body = serde_json::to_string_pretty(list)?;
+    if let Err(e) = std::fs::write(&tmp, body) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 pub fn list_for(data_root: &Path, server_id: &str) -> Vec<Schedule> {
@@ -104,10 +115,18 @@ async fn run_action(backend: &dyn NodeBackend, s: &Schedule, resolve_target: &Ba
             let _ = backend.send_command(&s.server_id, command).await;
         }
         ScheduleAction::Broadcast { message } => {
-            // `say` is Minecraft's broadcast; other games vary (best-effort).
-            let _ = backend
-                .send_command(&s.server_id, &format!("say {message}"))
-                .await;
+            // Strip newlines and control chars so a crafted broadcast can't inject extra commands.
+            let clean: String = message
+                .chars()
+                .map(|c| if c == '\n' || c == '\r' || c.is_control() { ' ' } else { c })
+                .collect();
+            let clean = clean.trim();
+            if !clean.is_empty() {
+                // `say` is Minecraft's broadcast; other games vary (best-effort).
+                let _ = backend
+                    .send_command(&s.server_id, &format!("say {clean}"))
+                    .await;
+            }
         }
         ScheduleAction::Backup {
             target_id,
@@ -201,11 +220,15 @@ pub fn spawn_scheduler(
     crate::metrics::spawn_sampler(backend.clone(), data_root.clone());
     tokio::spawn(async move {
         let start = Local::now();
+        // Track currently executing schedule ids so a slow backup never blocks other schedules
+        // and never double-fires on the next 30 s tick.
+        let in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let persist_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
             let now = Local::now();
             let list = load(&data_root);
-            for s in list.iter() {
+            for s in list {
                 if !s.enabled {
                     continue;
                 }
@@ -217,23 +240,45 @@ pub fn spawn_scheduler(
                     );
                     continue;
                 };
-                if next <= now {
+                if next > now {
+                    continue;
+                }
+                {
+                    let mut guard = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                    if !guard.insert(s.id.clone()) {
+                        continue;
+                    }
+                }
+                let backend = backend.clone();
+                let resolve_target = resolve_target.clone();
+                let data_root = data_root.clone();
+                let in_flight = in_flight.clone();
+                let persist_lock = persist_lock.clone();
+                let fired_ms = now.timestamp_millis();
+                tokio::spawn(async move {
                     tracing::info!(
                         "[scheduler] firing {:?} for server {}",
                         s.action,
                         s.server_id
                     );
-                    run_action(&*backend, s, &resolve_target).await;
-                    // Re-load and patch only this schedule: run_action can take minutes, and saving the
-                    // pre-tick snapshot would resurrect deleted schedules and clobber edits.
-                    let mut fresh = load(&data_root);
-                    if let Some(cur) = fresh.iter_mut().find(|x| x.id == s.id) {
-                        cur.last_run = Some(now.timestamp_millis());
-                        if let Err(e) = save(&data_root, &fresh) {
-                            tracing::warn!("[scheduler] persist failed: {e}");
+                    run_action(&*backend, &s, &resolve_target).await;
+                    // Re-load and patch only this schedule under lock so concurrent completions
+                    // don't clobber each other or resurrect deleted schedules.
+                    {
+                        let _g = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut fresh = load(&data_root);
+                        if let Some(cur) = fresh.iter_mut().find(|x| x.id == s.id) {
+                            cur.last_run = Some(fired_ms);
+                            if let Err(e) = save(&data_root, &fresh) {
+                                tracing::warn!("[scheduler] persist failed: {e}");
+                            }
                         }
                     }
-                }
+                    in_flight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&s.id);
+                });
             }
         }
     });

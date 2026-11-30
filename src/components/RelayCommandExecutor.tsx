@@ -27,6 +27,8 @@ const CMD_MAP: Record<string, { tauri: string; minRole: OrgRole; argTransform?: 
   'server.attach':        { tauri: 'attach_server', minRole: 'operator', argTransform: (c) => ({ serverId: c.target, nodeId: c.args?.nodeId ?? 'local' }) },
   'server.detach':        { tauri: 'detach_server', minRole: 'operator', argTransform: (c) => ({ serverId: c.target, nodeId: c.args?.nodeId ?? 'local' }) },
   'server.update_config': { tauri: 'update_server_config', minRole: 'admin', argTransform: (c) => ({ serverId: c.target, nodeId: c.args?.nodeId ?? 'local', config: c.args?.config }) },
+  'server.set_idle_stop': { tauri: 'set_server_idle_stop', minRole: 'admin', argTransform: (c) => ({ serverId: c.target, nodeId: c.args?.nodeId ?? 'local', minutes: typeof c.args?.minutes === 'number' ? c.args.minutes : null }) },
+  'server.player_action': { tauri: 'player_action', minRole: 'operator', argTransform: (c) => ({ serverId: c.target, nodeId: c.args?.nodeId ?? 'local', action: c.args?.action }) },
   'server.delete':        { tauri: 'delete_server', minRole: 'admin',    argTransform: (c) => ({ serverId: c.target, nodeId: c.args?.nodeId ?? 'local', deleteData: c.args?.deleteData ?? false }) },
   'server.reinstall':     { tauri: 'reinstall_server', minRole: 'admin', argTransform: (c) => ({ serverId: c.target, nodeId: c.args?.nodeId ?? 'local' }) },
   // Backups: the S3 secret never crosses the relay; targetId defaults to the first configured target.
@@ -152,6 +154,38 @@ export function RelayCommandExecutor() {
         }
         return;
       }
+      if (msg.cmd === 'server.players_list') {
+        try {
+          const players = await invoke('list_players', {
+            serverId: msg.target,
+            nodeId: (msg.args?.nodeId as string | undefined) ?? 'local',
+          });
+          await invoke('cloud_relay_send_event', {
+            payload: { kind: 'players_snapshot', request_id: msg.request_id, target: msg.target, players },
+          });
+        } catch (e) {
+          respond(msg, { success: false, error: describeError(e) });
+        }
+        return;
+      }
+      if (msg.cmd === 'server.metrics') {
+        try {
+          const sinceMs = typeof msg.args?.since === 'number'
+            ? msg.args.since
+            : Date.now() - 6 * 3_600_000;
+          const points = await invoke('query_metrics', {
+            serverId: msg.target,
+            sinceMs,
+            nodeId: (msg.args?.nodeId as string | undefined) ?? 'local',
+          });
+          await invoke('cloud_relay_send_event', {
+            payload: { kind: 'metrics_snapshot', request_id: msg.request_id, target: msg.target, points },
+          });
+        } catch (e) {
+          respond(msg, { success: false, error: describeError(e) });
+        }
+        return;
+      }
       // server.restart: a real stop-then-start (there is no single restart command).
       if (msg.cmd === 'server.restart') {
         if (!roleAtLeast(msg.by?.role ?? null, 'operator')) {
@@ -204,7 +238,7 @@ export function RelayCommandExecutor() {
 
 /** Relayed cmds that change a server's definition bypass serverStore: mirror its refresh + cloud sync
  *  (and tombstone on delete) so other devices don't keep a stale or ghost server. */
-const MUTATING_CMDS = new Set(['server.update_config', 'server.reinstall', 'server.delete']);
+const MUTATING_CMDS = new Set(['server.update_config', 'server.set_idle_stop', 'server.reinstall', 'server.delete']);
 function afterMutatingCmd(msg: RelayCmd): void {
   if (!MUTATING_CMDS.has(msg.cmd)) return;
   if (msg.cmd === 'server.delete' && msg.target) tombstoneInCloud(msg.target);

@@ -36,11 +36,18 @@ export function PlayersPanel({ serverId, nodeId }: { serverId: string; nodeId: s
   }, [serverId, nodeId]);
 
   useEffect(() => {
-    setLoading(true);
-    void refresh();
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      setLoading(true);
+      void refresh();
+    });
     // `list` echoes into the console log, so keep the cadence gentle.
     const t = setInterval(() => void refresh(), 30_000);
-    return () => clearInterval(t);
+    return () => {
+      cancelled = true;
+      clearInterval(t);
+    };
   }, [refresh]);
 
   const act = async (kind: Kind, target: string, askReason = false) => {

@@ -1,9 +1,10 @@
 import { useNavigate } from 'react-router-dom';
-import { Play, Square, Trash2, Network, ArrowRight, Cloud, Server as ServerIcon } from 'lucide-react';
+import { Play, Square, Trash2, Network, ArrowRight, Cloud, Server as ServerIcon, Moon } from 'lucide-react';
 import type { Server } from '../types';
 import { appConfirm } from '../stores/dialogStore';
 import { useServerStore } from '../stores/serverStore';
 import { useGamesStore } from '../stores/gamesStore';
+import { useCanAct } from '../utils/subUser';
 import { findGameConfig } from '../utils/gameTypes';
 import { GameIcon } from './GameIcon';
 
@@ -42,6 +43,8 @@ export function ServerCard({ server, machineLabel, machineKind, onOpen, onAction
   const navigate = useNavigate();
   const { startServer, stopServer, deleteServer, isLoading } = useServerStore();
   const { games } = useGamesStore();
+  const canOperate = useCanAct('server.start');
+  const canDelete = useCanAct('server.delete');
 
   const gameConfig = findGameConfig(games, server.game_type);
 
@@ -116,6 +119,15 @@ export function ServerCard({ server, machineLabel, machineKind, onOpen, onAction
               <Network size={12} className="text-slate-600" />
               <span className="font-mono tabular-nums">:{server.port}</span>
             </span>
+            {server.idle_stop_minutes != null && server.idle_stop_minutes > 0 && (
+              <span
+                className="inline-flex items-center gap-1 text-sky-400/80"
+                title={`Auto-stop after ${server.idle_stop_minutes} min idle`}
+              >
+                <Moon size={11} />
+                <span>{server.idle_stop_minutes}m</span>
+              </span>
+            )}
             {machineLabel && (
               <span className="inline-flex items-center gap-1.5 min-w-0" title={machineLabel}>
                 {machineKind === 'agent' ? (
@@ -132,7 +144,7 @@ export function ServerCard({ server, machineLabel, machineKind, onOpen, onAction
 
       {/* Actions — reveal on hover, but always render so layout doesn't shift */}
       <div className="server-card-actions">
-        {server.status === 'stopped' || server.status === 'crashed' || server.status === 'error' ? (
+        {canOperate && (server.status === 'stopped' || server.status === 'crashed' || server.status === 'error') ? (
           <button
             onClick={handleStart}
             disabled={isLoading}
@@ -141,7 +153,7 @@ export function ServerCard({ server, machineLabel, machineKind, onOpen, onAction
             <Play size={12} strokeWidth={2.5} />
             {server.status === 'crashed' ? 'Restart' : 'Start'}
           </button>
-        ) : server.status === 'running' ? (
+        ) : canOperate && server.status === 'running' ? (
           <button
             onClick={handleStop}
             disabled={isLoading}
@@ -152,14 +164,16 @@ export function ServerCard({ server, machineLabel, machineKind, onOpen, onAction
           </button>
         ) : null}
 
-        <button
-          onClick={handleDelete}
-          disabled={isLoading || server.status === 'running'}
-          className="btn btn-danger btn-sm"
-          aria-label="Delete server"
-        >
-          <Trash2 size={12} strokeWidth={2.2} />
-        </button>
+        {canDelete && (
+          <button
+            onClick={handleDelete}
+            disabled={isLoading || server.status === 'running'}
+            className="btn btn-danger btn-sm"
+            aria-label="Delete server"
+          >
+            <Trash2 size={12} strokeWidth={2.2} />
+          </button>
+        )}
 
         <span className="ml-auto inline-flex items-center gap-1 text-[11.5px] font-medium text-slate-500 group-hover:text-orange-300 transition-colors">
           Open

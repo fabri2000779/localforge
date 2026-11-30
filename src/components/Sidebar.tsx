@@ -7,11 +7,12 @@ import {
   Activity,
   Gamepad2,
   Cloud,
+  Search,
 } from 'lucide-react';
-import { useServerStore } from '../stores/serverStore';
 import { useDockerStore } from '../stores/dockerStore';
 import { useGamesStore } from '../stores/gamesStore';
 import { useNodesStore } from '../stores/nodesStore';
+import { useDisplayedServers } from '../utils/subUser';
 import { NodeSelector } from './NodeSelector';
 
 function navClass({ isActive }: { isActive: boolean }) {
@@ -19,18 +20,32 @@ function navClass({ isActive }: { isActive: boolean }) {
 }
 
 export function Sidebar() {
-  const serverCount = useServerStore((s) => s.servers.length);
-  const runningCount = useServerStore((s) => s.servers.filter((server) => server.status === 'running').length);
+  const displayedServers = useDisplayedServers();
+  const serverCount = displayedServers.length;
+  const runningCount = displayedServers.filter((server) => server.status === 'running').length;
   const dockerRunning = useDockerStore((s) => s.status?.running);
   const dockerVersion = useDockerStore((s) => s.info?.version);
   const customGamesCount = useGamesStore((s) => s.games.filter((game) => game.is_custom).length);
   const remoteCount = useNodesStore((s) => s.nodes.filter((node) => node.kind.kind === 'remote').length);
+  const activeNode = useNodesStore((s) => s.nodes.find((n) => n.id === s.activeNodeId));
 
   return (
     <aside className="app-sidebar">
       {/* Active node selector — has its own "Active node" label inside */}
-      <div className="px-3 pt-4 pb-3 border-b border-[var(--color-border)]">
+      <div className="px-3 pt-4 pb-3 border-b border-[var(--color-border)] space-y-2">
         <NodeSelector />
+        <button
+          type="button"
+          onClick={() => window.dispatchEvent(new CustomEvent('localforge:open-palette'))}
+          className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[12px] text-slate-400 hover:text-slate-200 bg-slate-900/60 hover:bg-slate-800/80 border border-slate-800 transition-colors"
+          title="Quick jump (Ctrl+K)"
+        >
+          <Search size={13} className="shrink-0 text-slate-500" />
+          <span className="flex-1 text-left">Quick jump…</span>
+          <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700/80">
+            Ctrl K
+          </kbd>
+        </button>
       </div>
 
       {/* Navigation */}
@@ -93,8 +108,8 @@ export function Sidebar() {
               dockerRunning ? 'status-running' : 'status-error'
             }`}
           />
-          <span className="text-[11.5px] font-medium text-slate-300">
-            {dockerRunning ? 'Docker connected' : 'Docker offline'}
+          <span className="text-[11.5px] font-medium text-slate-300 truncate">
+            {dockerRunning ? `${activeNode?.label ?? 'Docker'} online` : 'Node offline'}
           </span>
         </div>
         {runningCount > 0 && (

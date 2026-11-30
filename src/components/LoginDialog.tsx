@@ -12,7 +12,12 @@ interface Props {
   initialMode?: Mode;
 }
 
-export function LoginDialog({ open, onClose, initialMode = 'login' }: Props) {
+export function LoginDialog(props: Props) {
+  if (!props.open) return null;
+  return <LoginDialogInner {...props} />;
+}
+
+function LoginDialogInner({ open, onClose, initialMode = 'login' }: Props) {
   const [mode, setMode] = useState<Mode>(initialMode);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -31,16 +36,6 @@ export function LoginDialog({ open, onClose, initialMode = 'login' }: Props) {
   useEffect(() => {
     if (open && me) onClose();
   }, [open, me, onClose]);
-
-  // Reset transient state on close.
-  useEffect(() => {
-    if (!open) {
-      setSubmitted(false);
-      setMode(initialMode);
-    }
-  }, [open, initialMode]);
-
-  if (!open) return null;
 
   async function onSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();

@@ -6,6 +6,7 @@ pub mod docker;
 pub mod files;
 pub mod games;
 pub mod metrics;
+pub mod mods;
 pub mod nodes;
 pub mod players;
 pub mod schedules;

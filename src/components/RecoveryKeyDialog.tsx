@@ -11,7 +11,12 @@ interface Props {
   onClose: () => void;
 }
 
-export function RecoveryKeyDialog({ open, mode, onClose }: Props) {
+export function RecoveryKeyDialog(props: Props) {
+  if (!props.open) return null;
+  return <RecoveryKeyDialogInner {...props} />;
+}
+
+function RecoveryKeyDialogInner({ mode, onClose }: Props) {
   const exportKey = useAuthStore((s) => s.vaultExportKey);
   const importKey = useAuthStore((s) => s.vaultImportKey);
 
@@ -20,18 +25,13 @@ export function RecoveryKeyDialog({ open, mode, onClose }: Props) {
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
-    if (!open) {
-      setKeyText('');
-      setError(null);
-      setCopied(false);
-      return;
-    }
-    if (mode === 'show') {
-      void exportKey().then((k) => setKeyText(k ?? ''));
-    }
-  }, [open, mode, exportKey]);
-
-  if (!open) return null;
+    if (mode !== 'show') return;
+    let cancelled = false;
+    void exportKey().then((k) => {
+      if (!cancelled) setKeyText(k ?? '');
+    });
+    return () => { cancelled = true; };
+  }, [mode, exportKey]);
 
   async function onCopy() {
     try {

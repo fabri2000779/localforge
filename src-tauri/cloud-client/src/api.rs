@@ -136,6 +136,79 @@ pub async fn delete<R: DeserializeOwned>(path: &str, bearer: Option<&str>) -> Re
     request::<(), R>(reqwest::Method::DELETE, path, None, bearer).await
 }
 
+/// Fetch JSON from an external HTTPS endpoint (e.g. Modrinth API) using the shared TLS client.
+pub async fn fetch_external_json<R: DeserializeOwned>(
+    url: &str,
+    allowed_hosts: &[&str],
+) -> Result<R, String> {
+    let parsed = validate_external_https(url, allowed_hosts)?;
+    let res = client()
+        .get(parsed)
+        .send()
+        .await
+        .map_err(|e| format!("network error: {e}"))?;
+    if !res.status().is_success() {
+        return Err(format!("upstream returned HTTP {}", res.status().as_u16()));
+    }
+    res.json::<R>()
+        .await
+        .map_err(|e| format!("invalid JSON response: {e}"))
+}
+
+/// Download raw bytes from an allow-listed external HTTPS host with a hard size limit.
+pub async fn fetch_external_bytes(
+    url: &str,
+    allowed_hosts: &[&str],
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let parsed = validate_external_https(url, allowed_hosts)?;
+    let res = client()
+        .get(parsed)
+        .send()
+        .await
+        .map_err(|e| format!("download failed: {e}"))?;
+    if !res.status().is_success() {
+        return Err(format!("download returned HTTP {}", res.status().as_u16()));
+    }
+    // Validate final URL host as well in case of redirects.
+    let final_host = res.url().host_str().unwrap_or("").to_ascii_lowercase();
+    if res.url().scheme() != "https"
+        || !allowed_hosts
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(&final_host))
+    {
+        return Err(format!("refusing redirected host '{final_host}'"));
+    }
+    if let Some(len) = res.content_length() {
+        if len as usize > max_bytes {
+            return Err(format!("file exceeds size limit ({} MB)", max_bytes / (1024 * 1024)));
+        }
+    }
+    let bytes = res
+        .bytes()
+        .await
+        .map_err(|e| format!("download stream failed: {e}"))?;
+    if bytes.len() > max_bytes {
+        return Err(format!("file exceeds size limit ({} MB)", max_bytes / (1024 * 1024)));
+    }
+    Ok(bytes.to_vec())
+}
+
+fn validate_external_https(url: &str, allowed_hosts: &[&str]) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("only https:// URLs are allowed".into());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "URL missing host".to_string())?
+        .to_ascii_lowercase();
+    if !allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+        return Err(format!("host '{host}' is not allowed"));
+    }
+    Ok(parsed)
+}
+
 async fn request<B: Serialize, R: DeserializeOwned>(
     method: reqwest::Method,
     path: &str,

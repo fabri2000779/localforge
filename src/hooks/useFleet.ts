@@ -57,9 +57,15 @@ export function useOwnerFleet(enabled: boolean): {
 
   useEffect(() => {
     if (!enabled) return;
-    void fetchAll();
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) void fetchAll();
+    });
     const t = window.setInterval(() => void fetchAll(), 10000);
-    return () => window.clearInterval(t);
+    return () => {
+      cancelled = true;
+      window.clearInterval(t);
+    };
   }, [enabled, fetchAll]);
 
   const entries = useMemo<FleetEntry[]>(() => {

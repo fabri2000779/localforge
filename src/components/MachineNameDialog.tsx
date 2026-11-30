@@ -49,8 +49,13 @@ export function MachineNameDialog() {
     ) {
       return;
     }
-    setName(thisMachine.name);
-    setOpen(true);
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      setName(thisMachine.name);
+      setOpen(true);
+    });
+    return () => { cancelled = true; };
   }, [thisMachine, open]);
 
   function dismiss() {

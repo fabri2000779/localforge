@@ -252,6 +252,7 @@ mod tests {
             installed: true,
             install_container_id: None,
             restart_policy: Default::default(),
+            idle_stop_minutes: None,
         }
     }
 

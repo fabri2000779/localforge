@@ -541,6 +541,7 @@ impl NodeBackend for LocalDockerBackend {
             installed: false,
             install_container_id: None,
             restart_policy: Default::default(),
+            idle_stop_minutes: request.idle_stop_minutes.filter(|&m| m > 0),
         };
         server.container_id = Some(self.create_container_for(&server, &game).await?);
 
@@ -565,6 +566,22 @@ impl NodeBackend for LocalDockerBackend {
         let mut server = self.require_server(id)?;
         persistence::save_game_snapshot(&self.data_root, id, &game).map_err(BackendError::io)?;
         self.apply_game_config(&mut server, &game, true).await?;
+        Ok(server)
+    }
+
+    async fn set_idle_stop(&self, id: &str, minutes: Option<u32>) -> Result<Server> {
+        let normalized = match minutes {
+            Some(0) | None => None,
+            Some(m) if m > 1440 => {
+                return Err(BackendError::invalid(
+                    "idle_stop_minutes must be between 1 and 1440 (24 hours)",
+                ));
+            }
+            Some(m) => Some(m),
+        };
+        let mut server = self.require_server(id)?;
+        server.idle_stop_minutes = normalized;
+        persistence::save_server(&self.data_root, &server).map_err(BackendError::io)?;
         Ok(server)
     }
 

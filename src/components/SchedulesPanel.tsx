@@ -96,7 +96,13 @@ export function SchedulesPanel({ serverId, nodeId }: { serverId: string; nodeId:
     finally { setLoading(false); }
   }, [serverId, nodeId]);
 
-  useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) void refresh();
+    });
+    return () => { cancelled = true; };
+  }, [refresh]);
 
   // `busyKey` lets the create form register as 'new' so a double-click can't create duplicates.
   async function save(s: Schedule, busyKey: string = s.id) {

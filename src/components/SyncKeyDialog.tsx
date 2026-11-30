@@ -1,6 +1,6 @@
 /** Envelope-encryption setup modal driven by `syncKeyStatus` (create or enter the sync password).
  *  Dismissable: local-only use is first-class; OAuth users see it on first sign-in. */
-import { useEffect, useState, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import { X, ShieldCheck, KeyRound, AlertTriangle } from 'lucide-react';
 import { useAuthStore } from '../stores/authStore';
 
@@ -8,32 +8,25 @@ export function SyncKeyDialog() {
   const me = useAuthStore((s) => s.me);
   const status = useAuthStore((s) => s.syncKeyStatus);
   const openTick = useAuthStore((s) => s.openSyncKeyTick);
+
+  if (!me || status === null || status === 'unlocked') return null;
+
+  const instanceKey = `${me.id}:${status}:${openTick}`;
+  return <SyncKeyDialogInner key={instanceKey} status={status} />;
+}
+
+function SyncKeyDialogInner({ status }: { status: string }) {
   const setupSyncKey = useAuthStore((s) => s.setupSyncKey);
   const unlockSyncKey = useAuthStore((s) => s.unlockSyncKey);
 
-  // Explicit dismissal for this session; openSyncKeyTick re-opens it.
+  // Explicit dismissal for this session; remounting via instanceKey resets cleanly.
   const [dismissed, setDismissed] = useState(false);
   const [passphrase, setPassphrase] = useState('');
   const [confirm, setConfirm] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
-  // Reset transient state on sign-in/out, status flips and explicit opens.
-  useEffect(() => {
-    setPassphrase('');
-    setConfirm('');
-    setErr(null);
-    setSubmitting(false);
-    setDismissed(false);
-  }, [me?.id, status, openTick]);
-
-  const shouldShow =
-    !!me &&
-    status !== null &&
-    status !== 'unlocked' &&
-    !dismissed;
-
-  if (!shouldShow) return null;
+  if (dismissed) return null;
 
   const isSetup = status === 'not_set_up';
 

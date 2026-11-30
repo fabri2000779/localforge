@@ -144,6 +144,15 @@ pub trait NodeBackend: Send + Sync {
     /// the server is stopped, recreate the container when its env / command / port binding differ.
     async fn apply_server_config(&self, id: &str, game: GameConfig) -> Result<Server>;
 
+    /// Configure optional idle auto-stop (`None` disables it; `Some(minutes)` stops after `minutes`
+    /// continuous minutes with zero online players). Older remote agents return an error.
+    async fn set_idle_stop(&self, id: &str, minutes: Option<u32>) -> Result<Server> {
+        let _ = (id, minutes);
+        Err(BackendError::Other(
+            "idle auto-stop is not supported on this backend — upgrade the agent".into(),
+        ))
+    }
+
     /// Stop and remove the container, then delete the data directory and record.
     async fn delete_server(&self, id: &str) -> Result<()>;
 

@@ -48,6 +48,10 @@ interface ServerState {
     serverId: string,
     config: Record<string, string>,
   ) => Promise<boolean>;
+  setServerIdleStop: (
+    serverId: string,
+    minutes: number | null,
+  ) => Promise<boolean>;
   reinstallServer: (serverId: string) => Promise<void>;
   updateServerGame: (serverId: string) => Promise<void>;
   checkNeedsInstall: (serverId: string) => Promise<boolean>;
@@ -284,6 +288,34 @@ export const useServerStore = create<ServerState>((set, get) => ({
       return false;
     } catch (error) {
       console.error('[Store] updateServerConfig error:', error);
+      set({ error: String(error) });
+      return false;
+    }
+  },
+
+  setServerIdleStop: async (serverId, minutes) => {
+    try {
+      const normalized = minutes && minutes > 0 ? Math.min(Math.round(minutes), 1440) : null;
+      if (isRelayRouted()) {
+        await routeServerAction('server.set_idle_stop', { serverId, minutes: normalized });
+        emitAudit('server.set_idle_stop', serverId, { minutes: normalized });
+        return true;
+      }
+      const response = await invoke<ServerResponse>('set_server_idle_stop', {
+        serverId,
+        minutes: normalized,
+        nodeId: currentNodeId(),
+      });
+      if (response.success) {
+        emitAudit('server.set_idle_stop', serverId, { minutes: normalized });
+        await get().fetchServers();
+        autoSyncToCloud();
+        return true;
+      }
+      set({ error: response.error || 'Failed to update idle auto-stop' });
+      return false;
+    } catch (error) {
+      console.error('[Store] setServerIdleStop error:', error);
       set({ error: String(error) });
       return false;
     }

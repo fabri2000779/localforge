@@ -87,7 +87,8 @@ fn main() {
                         let resolver: localforge_backend_local::BackupTargetResolver =
                             Arc::new(|id| crate::backups::find_target(id).map(|(_, t)| t));
                         localforge_backend_local::spawn_scheduler(arc.clone(), paths::home_root(), resolver);
-                        localforge_backend_local::spawn_crash_watcher(arc, paths::home_root());
+                        localforge_backend_local::spawn_crash_watcher(arc.clone(), paths::home_root());
+                        localforge_backend_local::spawn_idle_watcher(arc);
                         tracing::info!("Local Docker backend connected");
                     }
                     Err(e) => {
@@ -133,6 +134,7 @@ fn main() {
             commands::server::attach_server,
             commands::server::detach_server,
             commands::server::update_server_config,
+            commands::server::set_server_idle_stop,
             commands::server::reinstall_server,
             commands::server::update_server_game,
             commands::server::check_needs_install,
@@ -184,6 +186,12 @@ fn main() {
             commands::webhooks::test_webhook,
             commands::players::list_players,
             commands::players::player_action,
+            commands::mods::search_modrinth,
+            commands::mods::get_modrinth_versions,
+            commands::mods::install_modrinth_mod,
+            commands::mods::list_installed_mods,
+            commands::mods::toggle_installed_mod,
+            commands::mods::delete_installed_mod,
             commands::nodes::test_remote_node,
             commands::nodes::add_remote_node,
             commands::nodes::remove_node,
@@ -240,6 +248,10 @@ fn main() {
             cloud::templates::cloud_templates_list,
             cloud::templates::cloud_template_get,
             cloud::templates::cloud_template_delete,
+            cloud::status::cloud_status_pages_list,
+            cloud::status::cloud_status_page_upsert,
+            cloud::status::cloud_status_page_heartbeat,
+            cloud::status::cloud_status_page_delete,
             cloud::push::cloud_push_notify,
             cloud::auth::cloud_export_data,
         ])

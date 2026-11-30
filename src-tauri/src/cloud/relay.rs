@@ -2,7 +2,7 @@
 //! frames to the React layer as `cloud://relay-*` events, and detects epoch/seq gaps.
 
 use futures_util::{SinkExt, StreamExt};
-use rand::RngExt;
+use localforge_cloud_client::relay::{urlencoded, ws_host, Backoff};
 use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,19 +11,6 @@ use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{api, auth};
-
-/// Every server message; we route on `kind`.
-#[derive(Debug, Deserialize)]
-struct Envelope {
-    #[serde(rename = "type")]
-    ty: String,
-    #[serde(default)]
-    epoch: Option<String>,
-    #[serde(default)]
-    seq: Option<u64>,
-    #[serde(default)]
-    kind: Option<String>,
-}
 
 /// Outbound queue drained into the WS while connected.
 type CmdQueue = Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>;
@@ -148,9 +135,10 @@ pub async fn cloud_relay_start(
                 .this_machine()
                 .await
                 .map(|m| m.id);
+            let host = ws_host(&super::api_origin());
             let mut url = format!(
                 "wss://{}/v1/relay/{}?token={}",
-                localforge_cloud_client::relay::ws_host(&super::api_origin()),
+                host,
                 org_id,
                 urlencoded(&token),
             );
@@ -160,19 +148,18 @@ pub async fn cloud_relay_start(
             }
 
             // Never log `url`: it carries the JWT.
-            tracing::debug!(
-                "[relay] connecting to wss://{}/v1/relay/{}",
-                localforge_cloud_client::relay::ws_host(&super::api_origin()),
-                org_id,
-            );
+            tracing::debug!("[relay] connecting to wss://{}/v1/relay/{}", host, org_id);
             match tokio_tungstenite::connect_async(&url).await {
                 Ok((mut ws, _)) => {
                     backoff.reset();
                     let _ = app_for_loop.emit("cloud://relay-connected", ());
-                    // App-level keepalive: Cloudflare drops idle sockets and the DO expects a client ping.
-                    let mut ping = tokio::time::interval(Duration::from_secs(30));
+                    // App-level keepalive: Cloudflare drops idle sockets and the DO auto-replies pong.
+                    let ping_interval = Duration::from_secs(30);
+                    let max_silence = ping_interval * 2 + Duration::from_secs(10);
+                    let mut ping = tokio::time::interval(ping_interval);
                     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     ping.tick().await; // consume the immediate first tick
+                    let mut last_rx = tokio::time::Instant::now();
                     loop {
                         tokio::select! {
                             biased;
@@ -191,6 +178,7 @@ pub async fn cloud_relay_start(
                             },
                             frame = ws.next() => match frame {
                                 Some(Ok(Message::Text(txt))) => {
+                                    last_rx = tokio::time::Instant::now();
                                     handle_text(
                                         &app_for_loop,
                                         &txt,
@@ -199,9 +187,12 @@ pub async fn cloud_relay_start(
                                     ).await;
                                 }
                                 Some(Ok(Message::Ping(p))) => {
+                                    last_rx = tokio::time::Instant::now();
                                     let _ = ws.send(Message::Pong(p)).await;
                                 }
-                                Some(Ok(_)) => {/* ignore binary / pong */}
+                                Some(Ok(_)) => {
+                                    last_rx = tokio::time::Instant::now();
+                                }
                                 Some(Err(e)) => {
                                     tracing::warn!("[relay] frame err: {}", e);
                                     break;
@@ -209,6 +200,10 @@ pub async fn cloud_relay_start(
                                 None => break,
                             },
                             _ = ping.tick() => {
+                                if last_rx.elapsed() >= max_silence {
+                                    tracing::warn!("[relay] keepalive pong timeout ({:?}); reconnecting", last_rx.elapsed());
+                                    break;
+                                }
                                 if ws.send(Message::Text("{\"type\":\"ping\"}".to_string().into())).await.is_err() {
                                     tracing::warn!("[relay] keepalive send failed; reconnecting");
                                     break;
@@ -226,7 +221,7 @@ pub async fn cloud_relay_start(
             }
 
             // Cancellable backoff wait so stop/restart is honoured promptly.
-            let delay = backoff.next();
+            let delay = backoff.next_delay();
             tokio::select! {
                 biased;
                 _ = &mut cancel_rx => return,
@@ -244,16 +239,20 @@ async fn handle_text(
     last_epoch: &mut Option<String>,
     last_seq: &mut Option<u64>,
 ) {
-    let env_msg: Envelope = match serde_json::from_str(txt) {
-        Ok(e) => e,
+    // Parse once into Value instead of deserializing twice per frame.
+    let value: serde_json::Value = match serde_json::from_str(txt) {
+        Ok(v) => v,
         Err(_) => return,
+    };
+    let Some(ty) = value.get("type").and_then(|v| v.as_str()) else {
+        return;
     };
 
     // Detect DO restarts (or first connection) — fetch state on epoch change.
-    if let Some(ep) = &env_msg.epoch {
-        let changed = last_epoch.as_ref().is_some_and(|prev| prev != ep);
+    if let Some(ep) = value.get("epoch").and_then(|v| v.as_str()) {
+        let changed = last_epoch.as_deref().is_some_and(|prev| prev != ep);
         let first = last_epoch.is_none();
-        *last_epoch = Some(ep.clone());
+        *last_epoch = Some(ep.to_string());
         if first || changed {
             // Reset the seq tracker too — a new epoch starts at 1.
             *last_seq = None;
@@ -263,7 +262,7 @@ async fn handle_text(
     }
 
     // Gap detection within an epoch: anything beyond +1 means a lost frame.
-    if let Some(seq) = env_msg.seq {
+    if let Some(seq) = value.get("seq").and_then(|v| v.as_u64()) {
         if let Some(prev) = last_seq {
             if seq > *prev + 1 {
                 tracing::warn!("[relay] seq gap: {} → {} (missed {})", prev, seq, seq - *prev - 1);
@@ -273,87 +272,30 @@ async fn handle_text(
         *last_seq = Some(seq);
     }
 
-    match env_msg.ty.as_str() {
+    match ty {
+        "pong" => {}
         "hello" => {
-            // Forward raw so the UI sees session/epoch/peers.
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(txt) {
-                let _ = app.emit("cloud://relay-hello", &value);
-            }
+            let _ = app.emit("cloud://relay-hello", &value);
         }
         "event" => {
-            if env_msg.kind.as_deref() == Some("sync_changed")
-                || env_msg.kind.as_deref() == Some("sync_deleted")
-            {
+            let kind = value.get("kind").and_then(|v| v.as_str());
+            if kind == Some("sync_changed") || kind == Some("sync_deleted") {
                 // The JS store owns the re-pull.
                 let _ = app.emit("cloud://sync-changed", ());
             }
-            // Forward raw so the React layer can match on `kind`.
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(txt) {
-                let _ = app.emit("cloud://relay-event", &value);
-            }
+            let _ = app.emit("cloud://relay-event", &value);
         }
         "cmd" => {
             // Owner side: the React executor maps the cmd to a local invoke and replies with an event.
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(txt) {
-                let _ = app.emit("cloud://relay-cmd", &value);
-            }
+            let _ = app.emit("cloud://relay-cmd", &value);
         }
         "error" => {
             // Server-side rejections (forbidden, unknown_cmd, …).
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(txt) {
-                let _ = app.emit("cloud://relay-error", &value);
-            }
+            let _ = app.emit("cloud://relay-error", &value);
         }
         "presence" => {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(txt) {
-                let _ = app.emit("cloud://relay-presence", &value);
-            }
+            let _ = app.emit("cloud://relay-presence", &value);
         }
         _ => {}
-    }
-}
-
-fn urlencoded(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    out
-}
-
-// Backoff
-
-struct Backoff {
-    attempt: u32,
-}
-
-impl Backoff {
-    fn new() -> Self {
-        Self { attempt: 0 }
-    }
-    fn reset(&mut self) {
-        self.attempt = 0;
-    }
-    fn next(&mut self) -> Duration {
-        // 250ms → 500ms → 1s → 2s → 4s → 8s → 16s → cap 30s, plus ±20% jitter.
-        let base_ms: u64 = match self.attempt {
-            0 => 250,
-            1 => 500,
-            2 => 1_000,
-            3 => 2_000,
-            4 => 4_000,
-            5 => 8_000,
-            6 => 16_000,
-            _ => 30_000,
-        };
-        self.attempt = (self.attempt + 1).min(7);
-        let jitter: f64 = rand::rng().random_range(-0.2..0.2);
-        let ms = (base_ms as f64 * (1.0 + jitter)).max(100.0);
-        Duration::from_millis(ms as u64)
     }
 }

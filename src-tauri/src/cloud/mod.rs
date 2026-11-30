@@ -10,6 +10,7 @@ pub mod oauth;
 pub mod orgs;
 pub mod push;
 pub mod relay;
+pub mod status;
 pub mod sync;
 pub mod templates;
 pub mod vault;

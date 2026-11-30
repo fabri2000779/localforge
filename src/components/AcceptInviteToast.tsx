@@ -29,10 +29,14 @@ export function AcceptInviteToast() {
 
   // Accept automatically once the user signs in.
   useEffect(() => {
-    if (pendingLogin && me && token) {
+    if (!pendingLogin || !me || !token) return;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
       setPendingLogin(false);
       void accept();
-    }
+    });
+    return () => { cancelled = true; };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [me, pendingLogin, token]);
 

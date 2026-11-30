@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { ArrowLeft, Loader2, AlertTriangle, Server } from 'lucide-react';
+import { ArrowLeft, Loader2, AlertTriangle, Server, Moon } from 'lucide-react';
 import { useServerStore } from '../stores/serverStore';
 import { useGamesStore } from '../stores/gamesStore';
 import { useNodesStore } from '../stores/nodesStore';
@@ -35,6 +35,9 @@ export function CreateServer() {
   const [port, setPort] = useState<number | undefined>(undefined);
   const [memoryMb, setMemoryMb] = useState<number>(2048);
   const [config, setConfig] = useState<Record<string, string>>({});
+  // Optional idle auto-stop (disabled by default; user explicitly opts in).
+  const [idleStopEnabled, setIdleStopEnabled] = useState(false);
+  const [idleStopMinutes, setIdleStopMinutes] = useState<number>(30);
 
   const gameConfig = selectedGame ? games.find((g) => g.game_type === selectedGame) : null;
 
@@ -68,12 +71,17 @@ export function CreateServer() {
   const handleCreate = async () => {
     if (!selectedGame || !serverName.trim()) return;
 
+    const supportsIdleStop = selectedGame === 'minecraft-java';
     const request: CreateServerRequest = {
       name: serverName.trim(),
       game_type: selectedGame,
       port,
       config,
       memory_mb: memoryMb,
+      idle_stop_minutes:
+        supportsIdleStop && idleStopEnabled && idleStopMinutes > 0
+          ? Math.min(Math.round(idleStopMinutes), 1440)
+          : null,
     };
 
     const server = await createServer(request);
@@ -83,7 +91,7 @@ export function CreateServer() {
   };
 
   const renderVariable = (variable: Variable) => {
-    const value = config[variable.env] || variable.default;
+    const value = config[variable.env] ?? variable.default;
 
     if (variable.options && variable.options.length > 0) {
       return (
@@ -281,6 +289,67 @@ export function CreateServer() {
                   {gameConfig?.min_ram_mb && ` • Minimum: ${gameConfig.min_ram_mb} MB`}
                 </p>
               </div>
+
+              {selectedGame === 'minecraft-java' && (
+                <div className="pt-3 border-t border-zinc-800/80">
+                  <div className="flex items-start justify-between gap-4">
+                    <div>
+                      <label className="input-label flex items-center gap-1.5 !mb-0.5">
+                        <Moon size={14} className="text-sky-400" />
+                        Auto-stop when idle (optional)
+                      </label>
+                      <p className="text-xs text-slate-500">
+                        Disabled by default. When enabled, gracefully stops the server after no players are online for the chosen time (you can change this anytime in Settings).
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={idleStopEnabled}
+                      onClick={() => setIdleStopEnabled((v) => !v)}
+                      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                        idleStopEnabled ? 'bg-orange-500' : 'bg-zinc-700'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                          idleStopEnabled ? 'translate-x-6' : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                  {idleStopEnabled && (
+                    <div className="mt-3 flex items-center gap-2 flex-wrap">
+                      {[15, 30, 60, 120].map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => setIdleStopMinutes(m)}
+                          className={`px-2.5 py-1 rounded-md text-xs font-medium border transition-colors ${
+                            idleStopMinutes === m
+                              ? 'bg-orange-500/20 border-orange-500/50 text-orange-200'
+                              : 'bg-zinc-800/60 border-zinc-700 text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          {m < 60 ? `${m} min` : `${m / 60}h`}
+                        </button>
+                      ))}
+                      <div className="flex items-center gap-1.5 ml-1">
+                        <input
+                          type="number"
+                          min={1}
+                          max={1440}
+                          value={idleStopMinutes}
+                          onChange={(e) => setIdleStopMinutes(Math.max(1, Math.min(1440, parseInt(e.target.value) || 1)))}
+                          className="input !w-20 !py-1 text-xs"
+                          aria-label="Idle timeout in minutes"
+                        />
+                        <span className="text-xs text-slate-500">min</span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 

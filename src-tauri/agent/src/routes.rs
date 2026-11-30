@@ -42,6 +42,7 @@ pub fn router(state: AppState) -> Router {
         .route("/servers/{id}", get(get_server).delete(delete_server))
         .route("/servers/{id}/config", patch(update_server_config))
         .route("/servers/{id}/apply-config", post(apply_server_config))
+        .route("/servers/{id}/idle-stop", patch(set_idle_stop))
         .route("/servers/{id}/start", post(start_server))
         .route("/servers/{id}/stop", post(stop_server))
         .route("/servers/{id}/status", get(server_status))
@@ -232,6 +233,23 @@ async fn apply_server_config(
 ) -> Result<Json<Server>, ApiError> {
     s.backend
         .apply_server_config(&id, body.game)
+        .await
+        .map(Json)
+        .map_err(map_err)
+}
+
+#[derive(Deserialize)]
+struct IdleStopBody {
+    minutes: Option<u32>,
+}
+
+async fn set_idle_stop(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<IdleStopBody>,
+) -> Result<Json<Server>, ApiError> {
+    s.backend
+        .set_idle_stop(&id, body.minutes)
         .await
         .map(Json)
         .map_err(map_err)

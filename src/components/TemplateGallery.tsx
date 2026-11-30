@@ -77,7 +77,12 @@ export function TemplateGallery({
 
   // The gallery is account-scoped (401 otherwise); load once signed in, and again after signing in here.
   useEffect(() => {
-    if (signedIn) void load();
+    if (!signedIn) return;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) void load();
+    });
+    return () => { cancelled = true; };
   }, [signedIn, load]);
 
   async function importTemplate(t: TemplateSummary) {

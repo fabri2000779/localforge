@@ -23,6 +23,8 @@ pub struct CloudServerConfig {
     pub config: std::collections::HashMap<String, String>,
     #[serde(default = "default_node_id")]
     pub node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_stop_minutes: Option<u32>,
 }
 
 fn default_node_id() -> String {
@@ -39,6 +41,7 @@ impl CloudServerConfig {
             memory_mb: s.memory_mb,
             config: s.config.clone(),
             node_id,
+            idle_stop_minutes: s.idle_stop_minutes,
         }
     }
 }

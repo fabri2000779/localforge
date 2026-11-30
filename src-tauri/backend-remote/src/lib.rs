@@ -220,6 +220,11 @@ struct ApplyConfigBody<'a> {
 }
 
 #[derive(Serialize)]
+struct IdleStopBody {
+    minutes: Option<u32>,
+}
+
+#[derive(Serialize)]
 struct CommandBody<'a> {
     command: &'a str,
 }
@@ -387,6 +392,14 @@ impl NodeBackend for RemoteAgentBackend {
         self.post_json(
             &format!("/v1/servers/{}/apply-config", id),
             &ApplyConfigBody { game: &game },
+        )
+        .await
+    }
+
+    async fn set_idle_stop(&self, id: &str, minutes: Option<u32>) -> Result<Server> {
+        self.patch_json(
+            &format!("/v1/servers/{}/idle-stop", id),
+            &IdleStopBody { minutes },
         )
         .await
     }

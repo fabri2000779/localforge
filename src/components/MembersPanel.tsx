@@ -62,7 +62,12 @@ export function MembersPanel() {
   }, []);
 
   useEffect(() => {
-    if (plan === 'team') void refresh();
+    if (plan !== 'team') return;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) void refresh();
+    });
+    return () => { cancelled = true; };
   }, [plan, refresh]);
 
   if (plan !== 'team' || !org) return null;
@@ -194,16 +199,15 @@ export function MembersPanel() {
 
 /** Post-removal key rotation (forward-secrecy hardening); needs the sync passphrase to re-wrap. */
 function RotateKeyDialog({ open, orgId, onClose }: { open: boolean; orgId: string; onClose: () => void }) {
+  if (!open) return null;
+  return <RotateKeyDialogInner orgId={orgId} onClose={onClose} />;
+}
+
+function RotateKeyDialogInner({ orgId, onClose }: { orgId: string; onClose: () => void }) {
   const [passphrase, setPassphrase] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  useEscapeClose(onClose, open && !busy);
-
-  useEffect(() => {
-    if (!open) { setPassphrase(''); setErr(null); setBusy(false); }
-  }, [open]);
-
-  if (!open) return null;
+  useEscapeClose(onClose, !busy);
 
   async function rotate() {
     setBusy(true); setErr(null);
@@ -261,23 +265,19 @@ function ensureRoleAtLeast(role: Member['role'], min: 'owner' | 'admin'): boolea
 }
 
 function InviteDialog({ open, orgId, onClose }: { open: boolean; orgId: string; onClose: () => void }) {
+  if (!open) return null;
+  return <InviteDialogInner orgId={orgId} onClose={onClose} />;
+}
+
+function InviteDialogInner({ orgId, onClose }: { orgId: string; onClose: () => void }) {
   const [email, setEmail] = useState('');
   const [role, setRole] = useState<'admin' | 'operator' | 'viewer'>('operator');
   const [submitting, setSubmitting] = useState(false);
-  useEscapeClose(onClose, open && !submitting);
+  useEscapeClose(onClose, !submitting);
   const [err, setErr] = useState<string | null>(null);
   // The shareable link carries the `#k=` secret (instant decryption); the emailed link has no key.
   const [link, setLink] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
-
-  useEffect(() => {
-    if (!open) {
-      setEmail(''); setRole('operator'); setErr(null); setSubmitting(false);
-      setLink(null); setCopied(false);
-    }
-  }, [open]);
-
-  if (!open) return null;
 
   async function onSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
